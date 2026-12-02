@@ -43,6 +43,15 @@ fi
 echo "[artex] 3/5 build worker + egress-proxy images (build-only profile)"
 docker compose --profile build-only build artex-worker artex-egress-proxy || fail "build worker/egress-proxy"
 
+# The runner binds only /workspace and /audit into worker containers (sandbox/
+# docker.go), NOT /app/skills — so skill scripts/wordlists (api-recon etc.) are
+# missing in the worker and recon falls back to a tiny hand-written list. Bake the
+# skills into the worker image so they are present where the agent's Bash runs.
+echo "[artex] 3b/5 bake skills into the worker image"
+rm -rf /tmp/wb && mkdir -p /tmp/wb && cp -r "$APPDIR/skills" /tmp/wb/skills
+printf 'FROM artex-worker:local\nUSER root\nCOPY skills /app/skills\nRUN chown -R 10001:10001 /app/skills 2>/dev/null || true\nUSER 10001:10001\n' > /tmp/wb/Dockerfile
+(cd /tmp/wb && docker build -t artex-worker:local .) || fail "bake skills into worker"
+
 echo "[artex] 4/5 build + start panel/postgres/runner"
 docker compose up -d --build || fail "compose up"
 
