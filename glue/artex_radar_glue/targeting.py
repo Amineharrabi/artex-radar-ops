@@ -127,12 +127,15 @@ def scope_summary(rows: list[tuple[str, str]]) -> str:
 
 
 SCOPED_GOAL = (
-    "Authorized bug-bounty assessment for program {program}. Begin at {url} as the "
-    "entry point. You MAY follow genuine, evidence-backed vulnerability chains into "
-    "any other asset within this engagement's scope ({scope}) — including multi-host "
-    "issues such as SSRF, cross-subdomain auth/CORS, and subdomain-takeover chains. "
-    "You must NOT send any request to a host outside this scope{excl}. Validate each "
-    "finding with minimal proof, capture concise evidence, and then stop."
+    "Authorized bug-bounty assessment for program {program}. Start by thoroughly "
+    "assessing the discovered host {url} — treat it as your entry point, not your "
+    "boundary. From there you MAY expand to any other in-scope asset ({scope}) "
+    "whenever a genuine, evidence-backed lead or vulnerability chain warrants it — "
+    "including multi-host issues such as SSRF, cross-subdomain auth/CORS, and "
+    "subdomain-takeover chains. Do not confine yourself to the single host if the "
+    "scope offers a better path to real impact. You must NOT send any request to a "
+    "host outside this scope{excl}. Validate each finding with minimal proof, "
+    "capture concise evidence, and then stop."
 )
 
 
