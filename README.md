@@ -171,6 +171,22 @@ All deploy tooling is in `deploy/remote/` and runs from the Windows box over SSH
   once (Redis then refused writes). VM was resized to ~48 GB; retention is capped
   in `/opt/bounty-radar/docker-compose.override.yml` (Kafka 12h/5GB, Redis save on).
 - **SFTP is flaky on the home box** — push files with base64-over-exec.
+- **Kafka topics vanish on reboot → the whole live feed dies silently.** Kafka has
+  no explicit `KAFKA_LOG_DIRS`, so it writes to the image default `/tmp/kafka-logs`
+  (ephemeral) while the persistent `kafka-data` volume at `/var/lib/kafka/data` sits
+  empty and unused. Auto-create is off and `kafka-init` is a one-shot (`restart:
+  "no"`) that does **not** re-run on reboot — so after a restart/recreate the
+  `ct.certs`/`hits`/`hits.candidates`/`scope.changes` topics are gone, the ingestor
+  loops on `ERROR Topic ct.certs not found in cluster metadata`, and `certs_per_minute`
+  reads **0** while hits still trickle from the certspotter/crtsh verification path
+  (so it looks "mostly alive"). **Symptom check:** `GET /api/v1/stats` → `certs_per_minute:0`,
+  and `kafka-topics.sh --list` shows only `__consumer_offsets`. **Immediate fix:**
+  `docker compose up kafka-init` (idempotent) to recreate the topics; ingestion
+  resumes within seconds. **Durable fix (applied):** `bounty-radar.service` now has
+  `ExecStartPre=... docker compose run --rm -T kafka-init`, so topics are always
+  (re)created before the pipeline starts. **Still open:** point `KAFKA_LOG_DIRS` at
+  `/var/lib/kafka/data` so the mounted volume is actually used and topics+data
+  survive a container recreate (needs a one-time kafka recreate + re-init).
 
 ---
 

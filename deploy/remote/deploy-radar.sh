@@ -86,6 +86,12 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=$APPDIR
+TimeoutStartSec=300
+# kafka-init is a one-shot that does NOT re-run on reboot, and Kafka's default log
+# dir (/tmp/kafka-logs) is ephemeral, so topics can vanish across a reboot/recreate
+# and the ingestor then dies with "Topic ct.certs not found". Recreate them before
+# the pipeline starts; --if-not-exists makes this idempotent (no-op if they exist).
+ExecStartPre=/usr/bin/sudo /usr/bin/docker compose run --rm -T kafka-init
 ExecStart=$APPDIR/.venv/bin/python $APPDIR/scripts/run_all.py
 Restart=always
 RestartSec=10
