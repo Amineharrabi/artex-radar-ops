@@ -32,6 +32,7 @@ class PollResult:
     watermark: float
     resolved: dict = field(default_factory=dict)
     dropped_noise: int = 0
+    dropped_free: int = 0
 
 
 def resolve_pending(cfg: Config, store: Store) -> dict[str, int]:
@@ -76,6 +77,7 @@ def poll_once(cfg: Config, store: Store, radar: RadarClient) -> PollResult:
     scanned = 0
     new = 0
     dropped = 0
+    dropped_free = 0
     max_seen = float(wm_raw) if wm_raw else 0.0
     for hit in radar.iter_hits(
         min_score=cfg.radar_min_score,
@@ -91,6 +93,12 @@ def poll_once(cfg: Config, store: Store, radar: RadarClient) -> PollResult:
         if cfg.drop_noise and is_noise(hit.get("host", ""), cfg.noise_extra_patterns):
             dropped += 1
             continue
+        # No charity work: drop hits from VDP / no-bounty programs at ingest so
+        # they never enter the queue (cached per program_id, fails open to paid).
+        pid = hit.get("program_id")
+        if cfg.require_paid and pid and not radar.program_is_paid(str(pid)):
+            dropped_free += 1
+            continue
         if store.upsert_hit(hit):
             new += 1
 
@@ -102,7 +110,7 @@ def poll_once(cfg: Config, store: Store, radar: RadarClient) -> PollResult:
     except Exception:
         pass
     return PollResult(scanned=scanned, new=new, watermark=max_seen,
-                      resolved=resolved, dropped_noise=dropped)
+                      resolved=resolved, dropped_noise=dropped, dropped_free=dropped_free)
 
 
 def _auto_approve_pass(cfg: Config, store: Store, radar: RadarClient, log) -> None:
@@ -129,12 +137,14 @@ def run_forever(cfg: Config, store: Store, radar: RadarClient, *, log=print) -> 
     while True:
         try:
             res = poll_once(cfg, store, radar)
-            if res.new or res.resolved or res.dropped_noise:
+            if res.new or res.resolved or res.dropped_noise or res.dropped_free:
                 parts = []
                 if res.new:
                     parts.append(f"+{res.new} new (scanned {res.scanned})")
                 if res.dropped_noise:
                     parts.append(f"dropped {res.dropped_noise} noise")
+                if res.dropped_free:
+                    parts.append(f"dropped {res.dropped_free} free/VDP")
                 if res.resolved:
                     parts.append("resolved " + ", ".join(
                         f"{k}={v}" for k, v in sorted(res.resolved.items())))

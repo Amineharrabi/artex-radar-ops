@@ -116,6 +116,25 @@ class RadarClient:
         r.raise_for_status()
         return r.json()
 
+    def program_is_paid(self, program_id: str) -> bool:
+        """Cached: does this program pay a bounty? VDP/no-bounty -> False.
+
+        Caches the decision per program_id for the client's lifetime (a daemon
+        reuses one client across polls, so a program is fetched once, not per hit).
+        Fails OPEN to paid on any fetch error — never silently drop on a blip.
+        A poller restart refreshes the cache if a program later starts paying.
+        """
+        from .programs import program_is_paid as _is_paid
+        cache = getattr(self, "_paid_cache", None)
+        if cache is None:
+            cache = self._paid_cache = {}
+        if program_id not in cache:
+            try:
+                cache[program_id] = _is_paid(self.get_program(program_id))
+            except Exception:
+                return True  # transient error -> treat as paid, don't cache
+        return cache[program_id]
+
     def register_hunter(self, name: str, email: str = "") -> dict[str, Any]:
         """POST /api/v1/hunters — returns the key ONCE. Operator-run helper.
 

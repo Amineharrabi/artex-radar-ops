@@ -212,6 +212,11 @@ def auto_approve_pending(cfg: Config, store: Store, artex: ArtexClient,
             continue
         if cfg.auto_approve_require_roe and not compliance_suffix(cfg, _hit_from_item(store, it)):
             continue
+        # Defense in depth: never dispatch a VDP/no-bounty program, even if one
+        # slipped into the queue before the ingest filter (prune clears those).
+        if (cfg.require_paid and radar is not None and it.program_id
+                and not radar.program_is_paid(it.program_id)):
+            continue
         picked.append(it)
         if len(picked) >= cap:
             break

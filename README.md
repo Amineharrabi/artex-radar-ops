@@ -81,6 +81,7 @@ glue resolve              # run a DNS resolve / re-check pass now
 glue delete <id>          # drop one item from the queue (e.g. after approving)
 glue prune                # drop decided (dispatched+rejected) items
 glue prune --noise        # drop queued noise (CI/preview/UUID/EC2-id hosts)
+glue prune --free         # drop queued hosts from VDP / no-bounty programs (no charity work)
 glue reap [--dry-run]     # reclaim leaked Docker sandboxes of non-running ARTEX tasks (cron'd every 10m)
 ```
 
@@ -92,6 +93,16 @@ glue reap [--dry-run]     # reclaim leaked Docker sandboxes of non-running ARTEX
   preview, or not live). `--resolvable` filters to `pub`.
 - **Noise filter** drops hosts that are almost never legit targets: per-build CI
   previews, UUID-named hosts, `i-<hex>` EC2 instance IDs. See `glue/artex_radar_glue/noise.py`.
+- **Paid-only filter (`GLUE_REQUIRE_PAID=true`, default ON).** Hits from VDP /
+  no-bounty programs are dropped at ingest so they never enter the queue — no
+  charity work. The signal is the Radar program DTO's `offers_bounty` /
+  `max_bounty` (a program is *free* only when positively `offers_bounty=false`
+  with no positive `max_bounty`; unknown/unfetchable fails **open** to paid).
+  Classification is cached per `program_id` on the Radar client (fetched once, not
+  per hit); a poller restart refreshes it if a program later starts paying. The
+  gate is also enforced in auto-approve, and `glue prune --free` purges any free
+  items already queued. See `glue/artex_radar_glue/programs.py`. Set
+  `GLUE_REQUIRE_PAID=false` to test free programs too.
 
 ---
 

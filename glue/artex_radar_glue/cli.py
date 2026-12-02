@@ -12,7 +12,7 @@
     glue reject <id> [--note]   decline a host
     glue status <id>            ARTEX task status + findings for a dispatched item
     glue delete <id>            remove one item from the queue
-    glue prune                  remove decided items (dispatched/rejected/failed); keeps pending
+    glue prune [--noise|--free] remove decided items; --noise drops queued noise; --free drops VDP/no-bounty programs
 """
 from __future__ import annotations
 
@@ -167,8 +167,8 @@ def cmd_poll(cfg: Config, args: argparse.Namespace) -> int:
                 res = poll_once(cfg, store, r)
                 rc = ", ".join(f"{k}={v}" for k, v in sorted(res.resolved.items())) or "none"
                 print(f"scanned={res.scanned} new={res.new} "
-                      f"dropped_noise={res.dropped_noise} resolved=[{rc}] "
-                      f"watermark={_ts(res.watermark)}")
+                      f"dropped_noise={res.dropped_noise} dropped_free={res.dropped_free} "
+                      f"resolved=[{rc}] watermark={_ts(res.watermark)}")
             else:
                 run_forever(cfg, store, r)
     finally:
@@ -441,6 +441,32 @@ def cmd_delete(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_prune(cfg: Config, args: argparse.Namespace) -> int:
     store = _open_store(cfg)
     try:
+        if getattr(args, "free", False):
+            pend = store.list(status=STATUS_PENDING, limit=1000000)
+            # Classify each distinct program once (cached in the client).
+            cfg.require_radar()
+            targets: list[PendingItem] = []
+            with _radar(cfg) as r:
+                for it in pend:
+                    if it.program_id and not r.program_is_paid(it.program_id):
+                        targets.append(it)
+            if not targets:
+                print("no free/VDP (no-bounty) programs in the pending queue"); return 0
+            progs = sorted({it.program_name or it.program_id for it in targets})
+            if not args.yes:
+                print(f"will delete {len(targets)} pending host(s) from "
+                      f"{len(progs)} no-bounty program(s):")
+                for name in progs[:8]:
+                    print(f"   - {name}")
+                if len(progs) > 8:
+                    print(f"   ... and {len(progs) - 8} more programs")
+                if input("proceed? [y/N]: ").strip().lower() not in ("y", "yes"):
+                    print("aborted."); return 1
+            for it in targets:
+                store.delete(it.hit_id)
+            rem = ", ".join(f"{k}={v}" for k, v in sorted(store.counts().items())) or "empty"
+            print(f"pruned {len(targets)} free/VDP item(s). remaining: {rem}")
+            return 0
         if getattr(args, "noise", False):
             pend = store.list(status=STATUS_PENDING, limit=1000000)
             targets = [it for it in pend
@@ -556,6 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="comma list of statuses to delete (default: dispatched,rejected,failed)")
     ppr.add_argument("--noise", action="store_true",
                      help="instead, delete PENDING per-tenant/instance noise hosts")
+    ppr.add_argument("--free", action="store_true",
+                     help="instead, delete PENDING hosts from VDP / no-bounty programs")
     ppr.add_argument("--yes", action="store_true", help="skip the confirm prompt")
     return p
 

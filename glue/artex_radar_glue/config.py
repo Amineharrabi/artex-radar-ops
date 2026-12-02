@@ -74,6 +74,7 @@ class Config:
     radar_page_limit: int = 200
     drop_noise: bool = True             # skip per-tenant/instance CT noise at poll time
     noise_extra_patterns: list[str] = field(default_factory=list)
+    require_paid: bool = True           # drop hits from VDP / no-bounty programs at ingest (no charity work)
 
     # --- Researcher identity (rules of engagement — tag your traffic) ---
     # Bugcrowd REQUIRES  X-Bug-Bounty: <handle>  on every request or it blocks you
@@ -153,6 +154,7 @@ class Config:
         c.radar_page_limit = _int("GLUE_RADAR_PAGE_LIMIT", c.radar_page_limit)
         c.drop_noise = _bool("GLUE_DROP_NOISE", c.drop_noise)
         c.noise_extra_patterns = _list("GLUE_NOISE_PATTERNS") or c.noise_extra_patterns
+        c.require_paid = _bool("GLUE_REQUIRE_PAID", c.require_paid)
 
         c.bugcrowd_handle = os.environ.get("GLUE_BUGCROWD_HANDLE", c.bugcrowd_handle)
         c.hackerone_handle = os.environ.get("GLUE_HACKERONE_HANDLE", c.hackerone_handle)
