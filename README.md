@@ -1,167 +1,257 @@
 # artex-radar-ops
 
-A **human-gated** bridge from [Bounty Radar](https://github.com/Amineharrabi/bounty-radar-full)
-(continuous recon) to [ARTEX](https://github.com/BaaRai/ARTEX) (autonomous pentest
-agent), with Terraform to host Radar on **Exoscale** and scripts to run ARTEX on
-a **Kimi Code** subscription.
+A bridge from [Bounty Radar](https://github.com/Amineharrabi/bounty-radar-full)
+(continuous CT-log recon) to [ARTEX](https://github.com/BaaRai/ARTEX) (autonomous
+pentest agent), with Terraform to host Radar on **Exoscale** and scripts to run
+ARTEX on a **Kimi Code** subscription.
 
-The design rule, straight from the ARTEX+Kimi guide this implements: **a human
-decision always sits between "a new host appeared" and "a tool touches it."**
-Nothing here auto-wires discovery to testing.
+Radar discovers in-scope hosts 24/7 → the **glue** poller pulls them into a local
+queue, filtering noise and resolving DNS → the operator approves a host from a CLI
+→ the glue dispatches an ARTEX task that an autonomous agent (Kimi `k3.1-pro`)
+runs behind a fail-closed egress wall.
+
+> **This README is the operational source of truth and is kept current.** If you
+> are resuming in a fresh session, read the **Live deployment** and **Autonomy
+> configuration** sections first — they describe the system as it is actually
+> running, not just as originally designed.
 
 ```
-  Exoscale VM                         Your own Linux box
-  ┌────────────────────┐              ┌───────────────────────────────────────┐
-  │ Bounty Radar        │   HTTPS      │  glue poller ──► pending queue (SQLite)│
-  │ (certstream→Kafka→  │◄────poll─────│                      │                 │
-  │  Mongo, /api/v1)    │  X-API-Key   │          operator ── glue approve ◄────┤
-  └────────────────────┘              │                      │                 │
-     discovery, 24/7                  │          dispatch ──► ARTEX (loopback)  │
-                                      │                       k3.1-pro via Kimi │
-                                      │                       egress-guard wall │
-                                      └───────────────────────────────────────┘
+  Exoscale VM (DE-FRA-1)                Ubuntu box (home LAN)
+  ┌─────────────────────┐              ┌────────────────────────────────────────┐
+  │ Bounty Radar         │   HTTPS      │  glue poller ──► pending queue (SQLite) │
+  │ certstream→Kafka→    │◄───poll──────│    (noise filter + DNS resolve)         │
+  │ Mongo/Redis, :8000   │  X-API-Key   │                  │                      │
+  └─────────────────────┘              │     operator ── glue approve ◄──────────┤
+    194.182.171.221                    │                  │                      │
+    discovery, 24/7                    │     dispatch ──► ARTEX :8787 (loopback)  │
+                                       │                  k3.1-pro via Kimi       │
+                                       │                  egress wall + sandbox   │
+                                       └────────────────────────────────────────┘
+                                         192.168.1.15  (user: amine)
 ```
 
-**Why this topology:** ARTEX binds to loopback and is the component that actually
-touches targets, so it stays on a host you control; Exoscale runs only the
-always-on discovery node. The glue lives *next to ARTEX* and polls Radar
-remotely, so ARTEX is never exposed to the internet except toward approved
-targets.
+**Why this topology:** ARTEX is the component that actually touches targets, so it
+stays on a host you control; Exoscale runs only the always-on discovery node. The
+glue lives *next to ARTEX* and polls Radar remotely, so ARTEX is never exposed to
+the internet except toward approved targets.
+
+---
+
+## Live deployment (current state)
+
+| Component | Where | Address | How to reach / manage |
+|---|---|---|---|
+| **Bounty Radar** | Exoscale VM, zone DE-FRA-1, Ubuntu 26.04 | API `http://194.182.171.221:8000` (bound loopback; `:8000` opened in the Exoscale SG only to the glue host's IP) | `ssh ubuntu@194.182.171.221` with `deploy/remote/id_ed25519`. Stack = docker compose (`br-kafka`/`br-redis`/`br-mongo`/`br-certstream`) + systemd unit `bounty-radar` running `scripts/run_all.py`. `ADMIN_TOKEN` in `/opt/bounty-radar/.env`. |
+| **ARTEX** | Ubuntu box `192.168.1.15` (user `amine`), `~/artex`, docker compose | `http://127.0.0.1:8787` (loopback only) | `ssh amine@192.168.1.15` with the same deploy key. `docker compose ps` → `artex`, `artex-runner`, `postgres`. Admin user is `ARTEX`; password in `~/glue/.env`. **Full ARTEX Go source is on the box at `~/artex`.** |
+| **The glue** | Ubuntu box, `~/glue` (venv `.venv`) | talks to Radar `:8000` + ARTEX `:8787` | `cd ~/glue && .venv/bin/python -m artex_radar_glue <cmd>`. Queue DB at `~/glue/glue.db`. Config in `~/glue/.env`. |
+| **glue poller** | Ubuntu box, systemd | — | `systemctl status artex-radar-glue-poller` (currently **active**). Polls `/api/v1/hits` every 300s, min score 40, novelty `new`, drops noise, resolves DNS. |
+| **Kimi LLM profile** | inside ARTEX (DB) | — | profile `kimi`, id **1**, model `k3.1-pro`, `thinking_type=enabled`, endpoint `https://api.kimi.ai/coding/`. |
+
+**Reaching these from the Windows dev box (`D:\Projects\artex-radar-ops`):** both
+VMs are driven over SSH via `deploy/remote/rexec.py` (paramiko). SFTP is flaky on
+the home box, so push files with base64-over-exec, not `rexec.py put`. The private
+key `deploy/remote/id_ed25519` is **gitignored**. Example:
+
+```bash
+cd deploy/remote
+export RHOST=192.168.1.15 RUSER=amine RKEY="$PWD/id_ed25519"
+python rexec.py run "cd ~/glue && .venv/bin/python -m artex_radar_glue list"
+# push a script when SFTP fails:
+B64=$(base64 -w0 some_script.py); python rexec.py run "echo $B64 | base64 -d > ~/glue/some_script.py"
+```
+`paramiko` is the only non-stdlib dep for rexec; `pip install paramiko` into any venv.
+
+---
+
+## Operating it day to day
+
+On the Ubuntu box, from `~/glue` (the `glue` entry point = `python -m artex_radar_glue`):
+
+```bash
+glue list                 # queued in-scope hosts, NEWEST FIRST (sorted by detection date)
+glue list --resolvable    # only hosts that currently resolve to a public IP (likely live)
+glue show <id>            # host, program, POLICY URL, derived scope + goal, DNS state
+#   ↑ open the policy URL. Confirm the host is in LIVE scope AND the program
+#     PERMITS automated testing. Radar cannot tell you this.
+glue approve <id>         # the GATE (one-step y/N); adds scope + dispatches to ARTEX
+glue status <id> --findings   # ARTEX task status + findings
+glue reject <id> --note "out of scope"
+glue resolve              # run a DNS resolve / re-check pass now
+glue delete <id>          # drop one item from the queue (e.g. after approving)
+glue prune                # drop decided (dispatched+rejected) items
+glue prune --noise        # drop queued noise (CI/preview/UUID/EC2-id hosts)
+```
+
+- **Sorting is by date, not score** (`store.list(sort="date")` is the default;
+  `sort="score"` still exists). The newest CT discoveries surface first.
+- **DNS classification** (`glue show`): `pub` = resolves to a routable public IP
+  (worth testing), `priv` = resolves only to private/internal space (usually a
+  dev/staging host you can't reach), `dns?` = does not resolve yet (ephemeral CI
+  preview, or not live). `--resolvable` filters to `pub`.
+- **Noise filter** drops hosts that are almost never legit targets: per-build CI
+  previews, UUID-named hosts, `i-<hex>` EC2 instance IDs. See `glue/artex_radar_glue/noise.py`.
+
+---
+
+## Autonomy configuration (what was tuned, and why)
+
+The goal is a **maximally autonomous** agent that explores freely within scope and
+**never pauses to ask the operator to run a command**. Changes made on the live
+ARTEX box (all reversible):
+
+1. **`ask_operator` tool unbound (the real autonomy fix).** `ask_operator` is a
+   DB-bound *tool*, seeded to `["worker","pentest"]` — so a prompt saying "never
+   call it" is only advisory and the model can still pause a run with it (it did:
+   the 12/02 Elastic trace). Fix: `PUT /api/tools/ask_operator {agents:[]}` removes
+   it from every agent's callable set, so the model **cannot** pause to ask you to
+   run a command. Script: `deploy/remote/unbind_ask_operator.py`. Reverse with
+   `POST /api/tools/ask_operator/reset` (restores `["worker","pentest"]`). This
+   also removes captcha/OTP/2FA asks — intended for autonomous unauth recon.
+2. **Worker/pentest prompts rewritten** so an environmental block → *record a fact
+   and continue with other in-scope work*, never hand off. The scope/egress guard
+   is kept **hard** (never bypass the wall, never reach a blocked/out-of-scope host
+   another way). Script: `deploy/remote/no_operator_asks.py`; reset with
+   `POST /api/agents/{key}/prompt/reset`. (`soften_prompt.py` is the earlier,
+   milder version — superseded.)
+3. **Timeouts raised.** Tasks were settling to `terminal state=timeout` from the
+   per-agent **wall-clock `run_seconds`** (default 1200s=20min), NOT from the token
+   budget or quota. Raised worker/pentest/planner to `run_seconds=3600,
+   max_turns=30` via `PUT /api/agents/{key}/config`. The glue also sets a task
+   `timeout_seconds=7200` so "extend task" works (an unbounded `timeout_seconds=0`
+   task cannot be extended).
+4. **Budgets raised** in `~/artex/.env`: intent 4M tokens / 30 turns, task 20M /
+   150. ARTEX counts InputTokens+OutputTokens, and InputTokens includes the cached
+   context re-sent each turn (~120k with the recon skill), so a worker spends
+   ~120k/turn before doing anything. Changing budgets needs `docker compose up -d`.
+5. **Redundant first-touch gate off:** `GLUE_TARGET_GATE=false` — the glue already
+   gates and scopes, so ARTEX's own target gate is off.
+6. **`python`→`python3` symlink** baked into `artex-worker:local` (the base image
+   only ships `python3`, unprivileged uid 10001).
+7. **Skills baked into the worker image.** ARTEX's runner binds only `/workspace`
+   and `/audit` into worker containers, not `/app/skills` — so api-recon's scripts
+   and wordlists were missing where the agent's shell runs. `deploy/remote/deploy-artex.sh`
+   now bakes `COPY skills /app/skills` into `artex-worker:local` (step 3b).
+8. **Traffic capture OFF.** Turning ARTEX traffic capture ON points the worker's
+   `CURL_CA_BUNDLE` at the MITM proxy CA, which is never provisioned into the
+   worker → all HTTPS fails with `curl 77` / status 000. Keep it off
+   (`PUT /api/settings {traffic_capture:false}`) until the CA is baked into the
+   worker (same "worker missing files" class — a good upstream task, see
+   `docs/HANDOFF-traffic-identification.md`).
+
+**One operator-pause path remains by design:** ARTEX's engine still halts a run if
+it detects a tight poll-loop / sweep-loop (anti-infinite-loop safety; it records a
+`gate_constant` fact for a planner pivot). That is not a "run this command" ask and
+is left on as a budget protector. It can be neutralized in `server/engine.go` if a
+task ever stalls on it.
+
+`deploy/remote/agents_audit.py` dumps every agent's prompt state (ask_operator
+count, never-ask flag, scope-guard flag) and recent tasks with timestamps — run it
+first when diagnosing autonomy/handoff behavior.
+
+---
+
+## Redeploy / admin runbook
+
+All deploy tooling is in `deploy/remote/` and runs from the Windows box over SSH:
+
+| Script | Purpose |
+|---|---|
+| `rexec.py` | paramiko remote exec/put/probe. Connection via env (`RHOST/RUSER/RKEY/RPASS/RPORT`, `RSUDO` for sudo-over-stdin). |
+| `deploy-radar.sh` | (re)deploy Radar to the Exoscale VM. Ships a **tarball of the local working copy via scp** (the GitHub repo is private → a VM can't `git clone` it). Skips the clone if `/opt/bounty-radar/docker-compose.yml` exists. |
+| `deploy-artex.sh` | (re)deploy/rebuild ARTEX on the Ubuntu box; step 3b bakes skills into `artex-worker:local`. |
+| `setup_artex.py` | create/verify the Kimi LLM profile + initial config. |
+| `no_operator_asks.py`, `unbind_ask_operator.py`, `soften_prompt.py`, `append_roe.py`, `agents_audit.py` | one-off ARTEX config edits (see Autonomy section). |
+
+**Gotchas that bit and will bite again:**
+- **Private repo → no clone on a fresh VM** (`could not read Username`). Deploy
+  ships a tarball via scp instead.
+- **Default python on the VMs is 3.14**, but Radar's pyproject requires `<3.14`.
+  Deploy uses **`uv` to fetch CPython 3.13** for the app venv.
+- **Radar disk fills from the Kafka cert firehose.** The 10 GB disk filled in ~2h
+  once (Redis then refused writes). VM was resized to ~48 GB; retention is capped
+  in `/opt/bounty-radar/docker-compose.override.yml` (Kafka 12h/5GB, Redis save on).
+- **SFTP is flaky on the home box** — push files with base64-over-exec.
 
 ---
 
 ## Repository layout
 
 ```
-glue/                     the Radar→(gate)→ARTEX glue service (Python, httpx)
-  artex_radar_glue/       package: config, store, radar_client, artex_client,
-                          targeting, poller, dispatcher, cli
-  tests/                  unit tests (17, all offline)
-  .env.example
-artex/                    point ARTEX at Kimi + per-engagement egress lists
+glue/                     the Radar→(gate)→ARTEX glue (Python, httpx + stdlib sqlite3)
+  artex_radar_glue/
+    config.py             all GLUE_* env knobs
+    store.py              SQLite pending queue (date-sorted default) + resolve tracking
+    radar_client.py       Radar REST client (iter_hits, register_hunter, get_program)
+    artex_client.py       ARTEX client (JWT login, Kimi profile, create_task, scope)
+    targeting.py          host → scope kind/value + goal text
+    dispatcher.py         plan_scope + dispatch + RoE compliance suffix
+    poller.py             poll_once: noise-drop + DNS resolve → queue
+    resolve.py            pub/priv/unresolved DNS classification
+    noise.py              is_noise (CI/preview/UUID/EC2-id)
+    cli.py                the `glue` CLI
+  tests/                  unit tests (offline)
+artex/
   .env.kimi.example       ARTEX env additions (budgets, pacing, sandbox, egress)
-  create_kimi_profile.sh  create+activate the Kimi LLM profile (the real driver)
-  egress-guard-lists/     scope-domains.txt / scope-cidrs.txt templates
+  create_kimi_profile.sh  create+activate the Kimi profile
 deploy/
   exoscale/               Terraform for the Radar node (+ cloud-init)
-  systemd/                unit for the glue poller
+  remote/                 SSH deploy + ARTEX-config tooling (see runbook); id_ed25519 gitignored
+  systemd/                artex-radar-glue-poller.service
 docs/
-  per-engagement-runbook.md
+  per-engagement-runbook.md          per-engagement checklist
+  HANDOFF-traffic-identification.md   task: native X-Bug-Bounty header injection in ARTEX
 ```
+
+---
+
+## RoE / traffic identification
+
+Bug-bounty programs require identifying your traffic (a handle in the UA or an
+`X-Bug-Bounty` header). Current state: `GLUE_HACKERONE_HANDLE=hrissa` injects the
+HackerOne handle via UA; the dispatcher's `compliance_suffix` adds the right
+identity per platform. Bugcrowd's `X-Bug-Bounty: <handle>` header needs
+`GLUE_BUGCROWD_HANDLE` set (still empty — pending a Bugcrowd account). Native,
+reliable header injection inside ARTEX is a separate task: see
+`docs/HANDOFF-traffic-identification.md` (the recording proxy at `:8788` is the
+MITM injection point; the egress-proxy is CONNECT-only and can't MITM HTTPS).
 
 ---
 
 ## Corrections to the original setup guide (verified against both repos)
 
-These were checked against the actual ARTEX and Radar source, and the official
-Kimi docs. They matter.
-
-| Topic | Guide said | Reality | Where it's handled |
-|---|---|---|---|
-| Kimi base URL | `api.kimi.com/coding/` | That's **mainland-China**. Overseas is **`api.kimi.ai/coding/`** | defaults in glue + `.env.kimi` |
-| Kimi model | `k3` | Current flagship is **`k3.1-pro`**; a mistyped id silently falls back to "K2.8 without thinking" | `GLUE_KIMI_MODEL` |
-| Thinking | "keep it on" | `k3.1-pro` **400s** if thinking is off — and ARTEX's **env LLM path can't enable thinking** | profile w/ `thinking_type=enabled` |
-| ARTEX LLM via env | implied sufficient | For k3.1-pro you **must** use an ARTEX **LLM profile** (only it has `thinking_type`) | `create_kimi_profile.sh`, `glue artex-setup` |
-| ARTEX task target | pass a host/target | `POST /api/tasks` has **no target field**; host goes in `goal` (≥80 chars, must contain a URL) | `targeting.build_goal` |
-| ARTEX scope | set at create | manual scope is a **separate** `POST /api/tasks/{id}/scope` (`source=manual`, approved) | `artex_client.add_scope` |
-| ARTEX auth | API key | **JWT bearer** via `POST /api/auth/login` (username must be `ARTEX`) | `artex_client` |
-| Radar → glue | "new-host webhook" | No global webhook env; webhooks are per-watchlist + SSRF-blocked. **Poll `/api/v1/hits`** with `X-API-Key` instead | `radar_client`, poll mode |
-| Radar "automation allowed" | assumed available | **No such field exists** in Radar — the operator must read the program policy | the approval gate |
+| Topic | Guide said | Reality |
+|---|---|---|
+| Kimi base URL | `api.kimi.com/coding/` | that's mainland-China; overseas is **`api.kimi.ai/coding/`** |
+| Kimi model | `k3` | flagship is **`k3.1-pro`**; a bad id silently falls back to "K2.8 without thinking" |
+| Thinking | "keep it on" | `k3.1-pro` **400s** if thinking is off, and ARTEX's env LLM path can't enable it → you **must** use an ARTEX **LLM profile** |
+| ARTEX task target | pass a host | `POST /api/tasks` has **no target field**; host goes in `goal` (≥80 chars, must contain a URL) |
+| ARTEX scope | set at create | manual scope is a separate `POST /api/tasks/{id}/scope` |
+| ARTEX auth | API key | **JWT bearer** via `POST /api/auth/login` (username `ARTEX`) |
+| Radar → glue | "new-host webhook" | no global webhook; **poll `/api/v1/hits`** with `X-API-Key` |
+| Radar "automation allowed" | assumed | **no such field** — the operator reads the program policy |
 
 ---
 
-## Quick start
-
-### Prerequisites
-- An **Exoscale** account + an IAM API key/secret (for Terraform).
-- A host you control for ARTEX: **Linux** (the egress-guard firewall is Linux-only), Docker, ~8 GB+ RAM, not co-located with Radar.
-- An **active Kimi Code subscription** and a key from the **Code Console**
-  (`https://www.kimi.com/code/console`) — *not* a `platform.moonshot.ai` key.
-- Python 3.10+ on the ARTEX box for the glue.
-- `terraform` ≥ 1.5 locally (the HCL here was written but not machine-validated in this environment — run `terraform validate` before `apply`).
-
-> I can't provision your Exoscale account, enter your Exoscale/Kimi/ARTEX
-> credentials, or create accounts — those steps are yours. Everything below is
-> ready to run; the secrets are blanks you fill.
-
-### A — Host Radar on Exoscale
-```bash
-cd deploy/exoscale
-cp terraform.tfvars.example terraform.tfvars   # fill in ssh key, allowed_cidrs, admin token
-export TF_VAR_exoscale_api_key=...  TF_VAR_exoscale_api_secret=...
-terraform init
-terraform validate
-terraform apply
-```
-Outputs give you the instance IP and the `radar_api_url`. If you set
-`radar_domain`, point its DNS A record at the IP first so Caddy can get a cert.
-Cloud-init brings up the Kafka/Redis/Mongo/certstream infra and the Radar
-pipeline under systemd. Lock `allowed_cidrs` to your own IP — it is not allowed
-to be `0.0.0.0/0`.
-
-### B — Point ARTEX at Kimi (on your box)
-1. Install ARTEX per its repo (`docker compose up -d --build`, grab the setup
-   token from `docker compose logs`, set the admin password at `/setup`).
-2. Append `artex/.env.kimi.example` values to ARTEX's `.env` (budgets, `quiet`
-   pacing with an identifying UA, `ARTEX_SANDBOX=required`, loopback bind).
-3. Create the Kimi **profile** (this is what actually runs k3.1-pro with thinking):
-   ```bash
-   ARTEX_PASSWORD=... KIMI_API_KEY=... ./artex/create_kimi_profile.sh
-   ```
-   or, once the glue is configured, `python -m artex_radar_glue artex-setup --test`.
-4. Turn on the network wall (per engagement): fill `egress-guard/lists/*` with
-   **only** the program's in-scope assets, start in `EGRESS_MODE=monitor`,
-   review `egress-guard/report.sh`, then switch to `enforce`.
-
-### C — Install the glue (on your box, next to ARTEX)
-```bash
-cd glue
-python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install .
-cp .env.example .env            # fill GLUE_RADAR_BASE_URL, GLUE_KIMI_API_KEY, GLUE_ARTEX_PASSWORD
-glue radar-register --name <you>   # creates a Radar hunter key (shown once) -> GLUE_RADAR_API_KEY
-glue doctor                        # verifies Radar + ARTEX connectivity
-```
-Run the poller continuously with `deploy/systemd/artex-radar-glue-poller.service`.
-
-### D — Daily flow
-```bash
-glue list                 # new in-scope hosts waiting (highest score first)
-glue show <id>            # host, program, POLICY URL, derived scope + goal
-#   ↑ open the policy URL. Confirm the host is in LIVE scope AND the program
-#     PERMITS automated testing. Radar cannot tell you this.
-glue approve <id>         # the GATE — type the host to confirm; dispatches to ARTEX
-glue status <id> --findings   # ARTEX task status + findings
-glue reject <id> --note "out of scope"
-```
-
----
-
-## The safety model
+## Safety model
 
 - **Discovery and testing are separate processes on separate hosts.** The poller
-  only ever writes to a local queue.
-- **Approval is explicit and interactive.** `glue approve` prints the program
-  policy URL and makes you retype the host before anything runs (`--yes` exists
-  for scripting but defaults off). `GLUE_DRY_RUN=true` walks the flow without
-  creating a task.
-- **Scope is pinned twice:** the glue adds an operator-approved ARTEX scope row
-  for exactly the one host, and ARTEX's **egress-guard** (fail-closed iptables
-  allowlist) is the real network containment. Keep both on.
-- **One host per task.** The goal text restricts activity to the single asset and
-  asks ARTEX not to pivot; `target_gate` is on by default.
+  only writes to a local queue.
+- **Approval is explicit.** `glue approve` dispatches only after the operator
+  confirms; it prints the program policy URL. Radar cannot tell you whether a
+  program permits automated testing — you check the policy.
+- **Scope is pinned twice:** the glue adds an operator-approved ARTEX scope row for
+  exactly the one host, and ARTEX's egress wall + required sandbox are the real
+  containment. The agent is autonomous *within* that wall, never through it.
+- **One host per task.** The goal restricts activity to the single asset.
 
-## Caveats (do not skip)
+## Caveats
+
 - **Quota, not money, is the limit.** Autonomous ARTEX on a coding-plan
-  subscription drains a weekly quota fast; run few, high-value hosts first. The
-  budgets in `.env.kimi` are starting points.
-- **Coding plan, non-coding workload.** The Kimi subscription is sold for coding
-  assistants; heavy autonomous pentest use may be throttled or flagged. Nothing
-  here changes that.
-- **The egress-guard has gaps** (IPv4-only, CDN-shared IPs, exfil via allowed
-  hosts). Strong wall, not a guarantee.
-- **Verify every finding by hand** before it goes near a report. Submit manually,
+  subscription drains a weekly quota — but in practice it's generous: 7 tasks over
+  ~6h used ~2% of the weekly Vivace quota.
+- **Verify every finding by hand** before it goes near a report; submit manually,
   in your own words, per the program's format.
+- **The egress wall has gaps** (IPv4-only, CDN-shared IPs). Strong, not a guarantee.
 - **Re-confirm the Kimi endpoints** in the Console before a real run — they move.
 
 See `docs/per-engagement-runbook.md` for the per-engagement checklist.
