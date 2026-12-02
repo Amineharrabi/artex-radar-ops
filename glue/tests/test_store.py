@@ -108,6 +108,17 @@ def test_delete_and_prune(tmp_path):
         s.close()
 
 
+def test_list_sort_date_vs_score(tmp_path):
+    s = Store(str(tmp_path / "t.db"))
+    try:
+        s.upsert_hit({**_hit("oldhigh", "a.com", 90), "detected_at": 1000.0})
+        s.upsert_hit({**_hit("newlow", "b.com", 30), "detected_at": 2000.0})
+        assert [i.hit_id for i in s.list(sort="date")][0] == "newlow"    # newest first
+        assert [i.hit_id for i in s.list(sort="score")][0] == "oldhigh"  # highest first
+    finally:
+        s.close()
+
+
 def test_watermark_roundtrip(tmp_path):
     s = Store(str(tmp_path / "t.db"))
     try:

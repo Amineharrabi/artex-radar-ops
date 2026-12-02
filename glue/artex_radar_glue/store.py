@@ -214,15 +214,19 @@ class Store:
             return PendingItem.from_row(rows[0])
         return None
 
-    def list(self, status: Optional[str] = None, limit: int = 100) -> list[PendingItem]:
+    def list(self, status: Optional[str] = None, limit: int = 100,
+             sort: str = "date") -> list[PendingItem]:
+        # sort is a fixed enum (not user text), so interpolating it is safe.
+        order = ("detected_at DESC, score DESC" if sort == "date"
+                 else "score DESC, detected_at DESC")
         if status:
             rows = self.conn.execute(
-                "SELECT * FROM pending WHERE status=? ORDER BY score DESC, detected_at DESC LIMIT ?",
+                f"SELECT * FROM pending WHERE status=? ORDER BY {order} LIMIT ?",
                 (status, limit),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT * FROM pending ORDER BY score DESC, detected_at DESC LIMIT ?",
+                f"SELECT * FROM pending ORDER BY {order} LIMIT ?",
                 (limit,),
             ).fetchall()
         return [PendingItem.from_row(r) for r in rows]

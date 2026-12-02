@@ -45,6 +45,12 @@ def _ts(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
 
 
+def _ts_short(epoch: float) -> str:
+    if not epoch:
+        return "  --  "
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%m-%d %H:%M")
+
+
 def _short(hit_id: str) -> str:
     return hit_id[:8]
 
@@ -165,15 +171,15 @@ def _print_item_row(it: PendingItem) -> None:
     flag = {STATUS_PENDING: " ", STATUS_APPROVED: "+", STATUS_REJECTED: "x",
             "dispatched": "*", "failed": "!"}.get(it.status, "?")
     task = f" task={it.artex_task_id}" if it.artex_task_id else ""
-    print(f"{flag} {_short(it.hit_id)}  score={it.score:>3}  {_dns_tag(it)}  "
-          f"{it.status:<10} {it.platform:<9} {it.host}{task}")
+    print(f"{flag} {_short(it.hit_id)}  {_ts_short(it.detected_at)}  score={it.score:>3}  "
+          f"{_dns_tag(it)}  {it.status:<10} {it.platform:<9} {it.host}{task}")
 
 
 def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
     store = _open_store(cfg)
     try:
         status = None if args.all else (args.status or STATUS_PENDING)
-        items = store.list(status=status, limit=args.limit)
+        items = store.list(status=status, limit=args.limit, sort=args.sort)
         if getattr(args, "resolvable", False):
             items = [it for it in items if it.resolve_status == "public"]
         if not items:
@@ -435,6 +441,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--all", action="store_true")
     pl.add_argument("--resolvable", action="store_true",
                     help="only hosts that resolve to a public IP")
+    pl.add_argument("--sort", choices=["date", "score"], default="date",
+                    help="order by newest detection (default) or by score")
     pl.add_argument("--limit", type=int, default=100)
 
     sub.add_parser("resolve", help="run a DNS resolve / re-check pass now")
