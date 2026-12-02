@@ -101,8 +101,10 @@ glue reap [--dry-run]     # reclaim leaked Docker sandboxes of non-running ARTEX
   Classification is cached per `program_id` on the Radar client (fetched once, not
   per hit); a poller restart refreshes it if a program later starts paying. The
   gate is also enforced in auto-approve, and `glue prune --free` purges any free
-  items already queued. See `glue/artex_radar_glue/programs.py`. Set
-  `GLUE_REQUIRE_PAID=false` to test free programs too.
+  items already queued (it's also **cron'd every 10 min** on the box as a safety
+  net, since ingest fails *open* on a program-fetch blip). See
+  `glue/artex_radar_glue/programs.py`. Set `GLUE_REQUIRE_PAID=false` to test free
+  programs too.
 
 ---
 
