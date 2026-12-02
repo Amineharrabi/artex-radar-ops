@@ -22,7 +22,8 @@ from typing import Optional
 
 from .artex_client import ArtexClient
 from .config import Config
-from .dispatcher import _hit_from_item, dispatch, plan_scope, resolve_profile_ids
+from .dispatcher import (_hit_from_item, compliance_suffix, dispatch,
+                         plan_scope, resolve_profile_ids)
 from .noise import is_noise
 from .poller import poll_once, resolve_pending, run_forever
 from .radar_client import RadarClient
@@ -272,6 +273,9 @@ def cmd_approve(cfg: Config, args: argparse.Namespace) -> int:
         if plan.exclusions:
             ex = ", ".join(plan.exclusions[:6]) + (" ..." if len(plan.exclusions) > 6 else "")
             print(f"  exclude : {ex}")
+        if not compliance_suffix(cfg, hit):
+            print(f"  ! RoE   : no identity handle set for '{it.platform}' — traffic "
+                  f"will NOT be tagged; you may be blocked and submissions voided")
         print(f"  goal    : {plan.goal[:150]}...")
         print("=" * 70)
         if cfg.dry_run:

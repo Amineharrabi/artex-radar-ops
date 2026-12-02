@@ -75,6 +75,13 @@ class Config:
     drop_noise: bool = True             # skip per-tenant/instance CT noise at poll time
     noise_extra_patterns: list[str] = field(default_factory=list)
 
+    # --- Researcher identity (rules of engagement — tag your traffic) ---
+    # Bugcrowd REQUIRES  X-Bug-Bounty: <handle>  on every request or it blocks you
+    # and invalidates submissions. HackerOne wants your handle in the UA.
+    bugcrowd_handle: str = ""
+    hackerone_handle: str = ""
+    researcher_handle: str = ""        # generic fallback for other platforms
+
     # --- ARTEX (local, loopback) ---
     artex_base_url: str = "http://127.0.0.1:8787"
     artex_username: str = "ARTEX"       # ARTEX requires this exact username
@@ -131,6 +138,9 @@ class Config:
         c.drop_noise = _bool("GLUE_DROP_NOISE", c.drop_noise)
         c.noise_extra_patterns = _list("GLUE_NOISE_PATTERNS") or c.noise_extra_patterns
 
+        c.bugcrowd_handle = os.environ.get("GLUE_BUGCROWD_HANDLE", c.bugcrowd_handle)
+        c.hackerone_handle = os.environ.get("GLUE_HACKERONE_HANDLE", c.hackerone_handle)
+        c.researcher_handle = os.environ.get("GLUE_RESEARCHER_HANDLE", c.researcher_handle)
         c.artex_base_url = os.environ.get("GLUE_ARTEX_BASE_URL", c.artex_base_url).rstrip("/")
         c.artex_username = os.environ.get("GLUE_ARTEX_USERNAME", c.artex_username)
         c.artex_password = os.environ.get("GLUE_ARTEX_PASSWORD", c.artex_password)

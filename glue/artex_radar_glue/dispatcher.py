@@ -42,6 +42,33 @@ class DispatchResult:
     plan: ScopePlan
 
 
+def compliance_suffix(cfg: Config, hit: dict) -> str:
+    """Rules-of-engagement traffic-tagging instruction, by platform.
+
+    Bugcrowd REQUIRES an X-Bug-Bounty header or it blocks you and invalidates
+    submissions; HackerOne wants the handle in the UA. The agent reads this from
+    the goal and adds it to every request (ARTEX has no way to force an arbitrary
+    header on HTTPS at the proxy, so it must be an explicit, mandatory instruction).
+    """
+    platform = str(hit.get("platform", "")).lower()
+    if platform == "bugcrowd" and cfg.bugcrowd_handle:
+        h = cfg.bugcrowd_handle
+        return (f" RULES OF ENGAGEMENT (mandatory): add the HTTP header "
+                f"'X-Bug-Bounty: {h}' to EVERY request you send to the target — every "
+                f"curl (-H 'X-Bug-Bounty: {h}'), every http tool, every fetch. Untagged "
+                f"traffic is blocked and invalidates submissions; never send a target "
+                f"request without this header.")
+    if platform == "hackerone" and cfg.hackerone_handle:
+        return (f" RULES OF ENGAGEMENT (mandatory): identify all target traffic as yours "
+                f"— include your handle '{cfg.hackerone_handle}' in the User-Agent on every "
+                f"request, plus any program-required identification header.")
+    if cfg.researcher_handle:
+        return (f" RULES OF ENGAGEMENT: identify all target traffic with your handle "
+                f"'{cfg.researcher_handle}' (User-Agent and any required header) on every "
+                f"request.")
+    return ""
+
+
 def plan_scope(cfg: Config, hit: dict, mode: str,
                radar: Optional[RadarClient] = None) -> ScopePlan:
     """Resolve the scope rows, exclusions and goal for a hit under `mode`.
@@ -52,8 +79,8 @@ def plan_scope(cfg: Config, hit: dict, mode: str,
     """
     program = str(hit.get("program_name") or hit.get("program_id") or "unknown program")
     if mode == "host":
-        return ScopePlan("host", [scope_kind_for(hit)], [],
-                         build_goal(hit, cfg.goal_template))
+        goal = build_goal(hit, cfg.goal_template) + compliance_suffix(cfg, hit)
+        return ScopePlan("host", [scope_kind_for(hit)], [], goal)
 
     rules_in: list = []
     rules_out: list = []
@@ -74,7 +101,7 @@ def plan_scope(cfg: Config, hit: dict, mode: str,
         exclusions = [str(r["pattern"]) for r in rules_out
                       if r.get("pattern") and excl_under_root(str(r["pattern"]), root_val)]
 
-    goal = build_scoped_goal(hit, program, rows, exclusions)
+    goal = build_scoped_goal(hit, program, rows, exclusions) + compliance_suffix(cfg, hit)
     return ScopePlan(mode, rows, exclusions, goal)
 
 
