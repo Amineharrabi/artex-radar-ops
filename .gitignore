@@ -1,0 +1,28 @@
+# secrets & local state
+.env
+*.env.local
+glue/.env
+glue.db
+# deploy SSH keypair (private key must never be committed)
+deploy/remote/id_ed25519
+deploy/remote/id_ed25519.pub
+glue/glue.db
+*.db-wal
+*.db-shm
+
+# python
+__pycache__/
+*.pyc
+.venv/
+glue/.venv/
+.pytest_cache/
+*.egg-info/
+
+# terraform
+deploy/exoscale/.terraform/
+deploy/exoscale/*.tfstate
+deploy/exoscale/*.tfstate.*
+deploy/exoscale/terraform.tfvars
+deploy/exoscale/*.tfvars
+!deploy/exoscale/terraform.tfvars.example
+crash.log

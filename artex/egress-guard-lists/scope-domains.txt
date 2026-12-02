@@ -1,0 +1,10 @@
+# egress-guard scope-domains.txt  (copy into ARTEX's egress-guard/lists/)
+# One domain per line. Every subdomain is auto-allowed when it resolves.
+# Put ONLY domains that are in the program's WRITTEN in-scope list.
+# Blank lines and #-comments are ignored.
+#
+# Per engagement, replace the examples below with the approved host(s).
+# For a single-host run from the glue, this can be exactly that one host.
+#
+# example.com
+# api.example.com

@@ -1,0 +1,9 @@
+# egress-guard scope-cidrs.txt  (copy into ARTEX's egress-guard/lists/)
+# One CIDR per line. Add ONLY IP ranges the program explicitly lists as in-scope.
+# Leave empty if the program scopes by domain only.
+# Blank lines and #-comments are ignored.
+#
+# Known gaps to respect (from ARTEX docs): IPv4-only, CDN-shared IPs may allow
+# co-hosted sites, and exfil through an allowed host is still possible.
+#
+# 203.0.113.0/24

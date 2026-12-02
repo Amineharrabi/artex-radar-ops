@@ -1,0 +1,491 @@
+"""Command-line interface - the operator's control surface and approval gate.
+
+    glue doctor                 check Radar + ARTEX connectivity
+    glue radar-register --name  create a Radar hunter API key (printed once)
+    glue artex-setup [--test]   create/verify the Kimi LLM profile in ARTEX
+    glue poll [--once]          pull new in-scope hosts into the pending queue
+    glue list [--status S]      show queued items (default: pending)
+    glue show <id>              full detail for one item (optional; approve shows it too)
+    glue approve <id> [--yes]   review inline + y/N, then dispatch to ARTEX (--yes skips the prompt)
+    glue reject <id> [--note]   decline a host
+    glue status <id>            ARTEX task status + findings for a dispatched item
+    glue delete <id>            remove one item from the queue
+    glue prune                  remove decided items (dispatched/rejected/failed); keeps pending
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from typing import Optional
+
+from .artex_client import ArtexClient
+from .config import Config
+from .dispatcher import _hit_from_item, dispatch, plan_scope, resolve_profile_ids
+from .noise import is_noise
+from .poller import poll_once, resolve_pending, run_forever
+from .radar_client import RadarClient
+from .resolve import looks_internal
+from .store import (STATUS_APPROVED, STATUS_DISPATCHED, STATUS_FAILED,
+                    STATUS_PENDING, STATUS_REJECTED, PendingItem, Store)
+from .targeting import build_goal, scope_kind_for
+
+_DNS_TAG = {"public": "pub ", "private": "priv", "unresolved": "dns?"}
+
+
+def _dns_tag(it: PendingItem) -> str:
+    return _DNS_TAG.get(it.resolve_status or "", " -  ")
+
+
+def _ts(epoch: float) -> str:
+    if not epoch:
+        return "-"
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+def _short(hit_id: str) -> str:
+    return hit_id[:8]
+
+
+def _open_store(cfg: Config) -> Store:
+    return Store(cfg.db_path)
+
+
+def _radar(cfg: Config) -> RadarClient:
+    cfg.require_radar()
+    return RadarClient(cfg.radar_base_url, cfg.radar_api_key,
+                       timeout=cfg.http_timeout)
+
+
+def _artex(cfg: Config) -> ArtexClient:
+    cfg.require_artex()
+    return ArtexClient(cfg.artex_base_url, cfg.artex_username, cfg.artex_password,
+                       timeout=cfg.http_timeout, verify=cfg.artex_verify_tls)
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
+    ok = True
+    print("== Bounty Radar ==")
+    try:
+        with _radar(cfg) as r:
+            h = r.health()
+            print(f"  OK  {cfg.radar_base_url}  {json.dumps(h)[:120]}")
+    except SystemExit as e:
+        print(f"  config: {e}"); ok = False
+    except Exception as e:
+        print(f"  FAIL {cfg.radar_base_url}: {e}"); ok = False
+
+    print("== ARTEX ==")
+    try:
+        with _artex(cfg) as a:
+            st = a.status()
+            print(f"  status: {json.dumps(st)}")
+            a.login()
+            print("  OK  authenticated")
+            pid = a.find_profile_id(cfg.llm_profile_name)
+            if pid is not None:
+                print(f"  LLM profile '{cfg.llm_profile_name}' -> id {pid}")
+            else:
+                print(f"  LLM profile '{cfg.llm_profile_name}' NOT found "
+                      f"(run `glue artex-setup`)")
+    except SystemExit as e:
+        print(f"  config: {e}"); ok = False
+    except Exception as e:
+        print(f"  FAIL {cfg.artex_base_url}: {e}"); ok = False
+    return 0 if ok else 1
+
+
+def cmd_radar_register(cfg: Config, args: argparse.Namespace) -> int:
+    # Registration is a public endpoint and is how you OBTAIN the key, so unlike
+    # every other radar command it must not require GLUE_RADAR_API_KEY.
+    if not cfg.radar_base_url:
+        raise SystemExit("missing required config: GLUE_RADAR_BASE_URL")
+    with RadarClient(cfg.radar_base_url, cfg.radar_api_key or "pending",
+                     timeout=cfg.http_timeout) as r:
+        out = r.register_hunter(args.name, args.email or "")
+    key = out.get("api_key") or out.get("key") or ""
+    print(json.dumps(out, indent=2))
+    if key:
+        print("\nSet this in your glue .env (it is shown only once):")
+        print(f"  GLUE_RADAR_API_KEY={key}")
+    return 0
+
+
+def cmd_artex_setup(cfg: Config, args: argparse.Namespace) -> int:
+    with _artex(cfg) as a:
+        if args.init:
+            if not cfg.artex_setup_token:
+                print("GLUE_ARTEX_SETUP_TOKEN is required for --init "
+                      "(ARTEX prints it to stderr on first start).", file=sys.stderr)
+                return 2
+            a.init_admin(cfg.artex_password, cfg.artex_setup_token)
+            print("ARTEX admin initialized; password set.")
+        ids = resolve_profile_ids(cfg, a)
+        if not ids:
+            print("No LLM profile resolved. Set GLUE_KIMI_API_KEY to create the "
+                  f"'{cfg.llm_profile_name}' profile, or GLUE_LLM_PROFILE_IDS.",
+                  file=sys.stderr)
+            return 2
+        print(f"Kimi profile ready: name='{cfg.llm_profile_name}' id(s)={ids}")
+        print(f"  base_url={cfg.kimi_base_url}  model={cfg.kimi_model}  "
+              f"thinking={cfg.kimi_thinking_type}  effort={cfg.kimi_reasoning_effort}")
+        if args.test:
+            try:
+                res = a.test_llm()
+                print(f"  connection test: {json.dumps(res)[:200]}")
+            except Exception as e:
+                print(f"  connection test failed: {e}", file=sys.stderr)
+                return 1
+    return 0
+
+
+def cmd_poll(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        with _radar(cfg) as r:
+            if args.once:
+                res = poll_once(cfg, store, r)
+                rc = ", ".join(f"{k}={v}" for k, v in sorted(res.resolved.items())) or "none"
+                print(f"scanned={res.scanned} new={res.new} "
+                      f"dropped_noise={res.dropped_noise} resolved=[{rc}] "
+                      f"watermark={_ts(res.watermark)}")
+            else:
+                run_forever(cfg, store, r)
+    finally:
+        store.close()
+    return 0
+
+
+def _print_item_row(it: PendingItem) -> None:
+    flag = {STATUS_PENDING: " ", STATUS_APPROVED: "+", STATUS_REJECTED: "x",
+            "dispatched": "*", "failed": "!"}.get(it.status, "?")
+    task = f" task={it.artex_task_id}" if it.artex_task_id else ""
+    print(f"{flag} {_short(it.hit_id)}  score={it.score:>3}  {_dns_tag(it)}  "
+          f"{it.status:<10} {it.platform:<9} {it.host}{task}")
+
+
+def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        status = None if args.all else (args.status or STATUS_PENDING)
+        items = store.list(status=status, limit=args.limit)
+        if getattr(args, "resolvable", False):
+            items = [it for it in items if it.resolve_status == "public"]
+        if not items:
+            print(f"(no items{'' if args.all else f' with status={status}'})")
+            return 0
+        for it in items:
+            _print_item_row(it)
+        c = store.counts()
+        print("\ncounts: " + ", ".join(f"{k}={v}" for k, v in sorted(c.items())))
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        it = store.find(args.id)
+        if not it:
+            print(f"no item matching '{args.id}'", file=sys.stderr); return 2
+        hit = _hit_from_item(store, it)
+        print(f"hit_id      {it.hit_id}")
+        print(f"host        {it.host}   (type={it.hit_type or 'host'})")
+        print(f"program     {it.program_name or it.program_id}  [{it.platform}]")
+        print(f"POLICY URL  {it.program_url or '(none)'}   <-- review BEFORE approving")
+        print(f"score       {it.score}   novelty={it.novelty}")
+        print(f"detected    {_ts(it.detected_at)}")
+        rs = it.resolve_status
+        ips = ", ".join(it.resolve_ips or [])
+        if rs == "public":
+            print(f"resolves    PUBLIC -> {ips}   (testable now)")
+        elif rs == "private":
+            print(f"resolves    private IP only ({ips}) — not externally reachable")
+        elif rs == "unresolved":
+            print(f"resolves    NO — NXDOMAIN after {it.resolve_attempts} check(s); "
+                  f"held and re-checked (a fresh host may go live later)")
+        else:
+            print("resolves    (not checked yet — run `glue resolve`)")
+        if looks_internal(it.host):
+            print("            note: name looks internal (internal/corp/mgmt/vpn) — "
+                  "often non-public")
+        print(f"status      {it.status}" + (f"   artex_task={it.artex_task_id}" if it.artex_task_id else ""))
+        if it.cert_domains:
+            print(f"cert SANs   {', '.join(it.cert_domains[:8])}"
+                  + (" ..." if len(it.cert_domains) > 8 else ""))
+        if it.note:
+            print(f"note        {it.note}")
+        plan = plan_scope(cfg, hit, cfg.scope_mode, radar=None)
+        print(f"\nscope mode  {plan.mode}")
+        print(f"if approved -> ARTEX scope: {plan.summary}")
+        print(f"            -> goal: {plan.goal[:200]}...")
+        if cfg.scope_mode != "host":
+            print("            (exact exclusions + full program set resolved at approve)")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_approve(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        it = store.find(args.id)
+        if not it:
+            print(f"no item matching '{args.id}'", file=sys.stderr); return 2
+        if it.status not in (STATUS_PENDING, "failed"):
+            print(f"item {_short(it.hit_id)} is '{it.status}', not approvable.",
+                  file=sys.stderr)
+            return 2
+
+        # Resolve the scope plan (root/program consult Radar for the real rules).
+        mode = args.scope or cfg.scope_mode
+        hit = _hit_from_item(store, it)
+        radar = None
+        try:
+            if mode != "host":
+                cfg.require_radar()
+                radar = RadarClient(cfg.radar_base_url, cfg.radar_api_key,
+                                    timeout=cfg.http_timeout)
+            plan = plan_scope(cfg, hit, mode, radar=radar)
+        finally:
+            if radar is not None:
+                radar.close()
+
+        # One-step gate: show everything needed to decide, then a single y/N.
+        rs = it.resolve_status or "unchecked"
+        ipinfo = (" -> " + ", ".join((it.resolve_ips or [])[:4])) if it.resolve_ips else ""
+        unreachable = rs in ("private", "unresolved")
+        print("=" * 70)
+        print(f"APPROVE -> ARTEX   {it.host}   (score {it.score}, {it.platform})")
+        print(f"  program : {it.program_name or it.program_id}")
+        print(f"  POLICY  : {it.program_url or '(none on record)'}   "
+              f"<- confirm in-scope + automation allowed")
+        print(f"  DNS     : {rs}{ipinfo}"
+              + ("   (ARTEX likely cannot reach it)" if unreachable else ""))
+        print(f"  SCOPE   : [{plan.mode}] {plan.summary}   "
+              "(ARTEX may act on ANY asset here)")
+        if plan.exclusions:
+            ex = ", ".join(plan.exclusions[:6]) + (" ..." if len(plan.exclusions) > 6 else "")
+            print(f"  exclude : {ex}")
+        print(f"  goal    : {plan.goal[:150]}...")
+        print("=" * 70)
+        if cfg.dry_run:
+            print("DRY_RUN set: not dispatching.")
+            return 0
+        if not args.yes:
+            prompt = "Approve and dispatch? [y/N]: "
+            if unreachable:
+                prompt = f"Host looks {rs} — approve anyway? [y/N]: "
+            if input(prompt).strip().lower() not in ("y", "yes"):
+                print("aborted.")
+                return 1
+
+        store.set_status(it.hit_id, STATUS_APPROVED, decided_by=args.by)
+        with _artex(cfg) as a:
+            res = dispatch(cfg, store, a, it, plan, decided_by=args.by)
+        print(f"dispatched -> ARTEX task {res.task_id}  "
+              f"scope[{res.plan.mode}]: {res.plan.summary}")
+        print(f"track with:  glue status {_short(it.hit_id)}")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_reject(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        it = store.find(args.id)
+        if not it:
+            print(f"no item matching '{args.id}'", file=sys.stderr); return 2
+        store.set_status(it.hit_id, STATUS_REJECTED, note=args.note, decided_by=args.by)
+        print(f"rejected {_short(it.hit_id)} ({it.host})")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        it = store.find(args.id)
+        if not it:
+            print(f"no item matching '{args.id}'", file=sys.stderr); return 2
+        if not it.artex_task_id:
+            print(f"item {_short(it.hit_id)} has no ARTEX task "
+                  f"(status={it.status}).")
+            return 0
+        with _artex(cfg) as a:
+            task = a.get_task(it.artex_task_id)
+            print(f"task {it.artex_task_id}: "
+                  f"status={task.get('status')} phase={task.get('phase','')}")
+            if args.findings:
+                f = a.get_findings(it.artex_task_id)
+                items = f if isinstance(f, list) else f.get("items", [])
+                print(f"findings: {len(items)}")
+                for fi in items[: args.limit]:
+                    print(f"  [{fi.get('severity','?')}] {fi.get('title', fi.get('name',''))}")
+    finally:
+        store.close()
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+def cmd_resolve(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        counts = resolve_pending(cfg, store)
+        if counts:
+            print("resolved: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        else:
+            print("nothing needed resolving")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_delete(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        it = store.find(args.id)
+        if not it:
+            print(f"no item matching '{args.id}'", file=sys.stderr); return 2
+        store.delete(it.hit_id)
+        print(f"deleted {_short(it.hit_id)} ({it.host})")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_prune(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        if getattr(args, "noise", False):
+            pend = store.list(status=STATUS_PENDING, limit=1000000)
+            targets = [it for it in pend
+                       if is_noise(it.host, cfg.noise_extra_patterns)]
+            if not targets:
+                print("no per-tenant/instance noise in the pending queue"); return 0
+            if not args.yes:
+                print(f"will delete {len(targets)} pending noise host(s):")
+                for it in targets[:5]:
+                    print(f"   - {it.host}")
+                if len(targets) > 5:
+                    print(f"   ... and {len(targets) - 5} more")
+                if input("proceed? [y/N]: ").strip().lower() not in ("y", "yes"):
+                    print("aborted."); return 1
+            for it in targets:
+                store.delete(it.hit_id)
+            rem = ", ".join(f"{k}={v}" for k, v in sorted(store.counts().items())) or "empty"
+            print(f"pruned {len(targets)} noise item(s). remaining: {rem}")
+            return 0
+        if args.status:
+            statuses = [s.strip() for s in args.status.split(",") if s.strip()]
+        else:
+            statuses = [STATUS_DISPATCHED, STATUS_REJECTED, STATUS_FAILED]
+        counts = store.counts()
+        n = sum(counts.get(s, 0) for s in statuses)
+        if n == 0:
+            print(f"nothing to prune (statuses: {', '.join(statuses)})"); return 0
+        if not args.yes:
+            print(f"will delete {n} item(s) with status in [{', '.join(statuses)}]; "
+                  f"pending items are kept.")
+            print("(ARTEX tasks already created are NOT affected — this only clears "
+                  "the glue queue.)")
+            if input("proceed? [y/N]: ").strip().lower() not in ("y", "yes"):
+                print("aborted."); return 1
+        removed = store.delete_by_status(statuses)
+        rem = ", ".join(f"{k}={v}" for k, v in sorted(store.counts().items())) or "empty"
+        print(f"pruned {removed} item(s). remaining: {rem}")
+    finally:
+        store.close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="glue", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--env", default=".env", help="path to .env (default: .env)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="check Radar + ARTEX connectivity")
+
+    pr = sub.add_parser("radar-register", help="create a Radar hunter API key")
+    pr.add_argument("--name", required=True)
+    pr.add_argument("--email", default="")
+
+    pa = sub.add_parser("artex-setup", help="create/verify the Kimi LLM profile")
+    pa.add_argument("--init", action="store_true",
+                    help="first-run admin init using GLUE_ARTEX_SETUP_TOKEN")
+    pa.add_argument("--test", action="store_true", help="run an LLM connection test")
+
+    pp = sub.add_parser("poll", help="pull new hosts into the pending queue")
+    pp.add_argument("--once", action="store_true", help="poll once and exit")
+
+    pl = sub.add_parser("list", help="list queued items")
+    pl.add_argument("--status", default=None)
+    pl.add_argument("--all", action="store_true")
+    pl.add_argument("--resolvable", action="store_true",
+                    help="only hosts that resolve to a public IP")
+    pl.add_argument("--limit", type=int, default=100)
+
+    sub.add_parser("resolve", help="run a DNS resolve / re-check pass now")
+
+    ps = sub.add_parser("show", help="detail for one item")
+    ps.add_argument("id")
+
+    pap = sub.add_parser("approve",
+                         help="review inline + y/N confirm, then dispatch to ARTEX")
+    pap.add_argument("id")
+    pap.add_argument("--scope", choices=["host", "root", "program"], default=None,
+                     help="override the default scope breadth for this task")
+    pap.add_argument("--yes", action="store_true", help="skip the interactive confirm")
+    pap.add_argument("--by", default="operator")
+
+    prj = sub.add_parser("reject", help="decline a host")
+    prj.add_argument("id")
+    prj.add_argument("--note", default="")
+    prj.add_argument("--by", default="operator")
+
+    pst = sub.add_parser("status", help="ARTEX task status for a dispatched item")
+    pst.add_argument("id")
+    pst.add_argument("--findings", action="store_true")
+    pst.add_argument("--limit", type=int, default=20)
+
+    pdl = sub.add_parser("delete", help="remove one item from the queue")
+    pdl.add_argument("id")
+
+    ppr = sub.add_parser("prune",
+                         help="remove decided items (dispatched/rejected/failed); keeps pending")
+    ppr.add_argument("--status", default=None,
+                     help="comma list of statuses to delete (default: dispatched,rejected,failed)")
+    ppr.add_argument("--noise", action="store_true",
+                     help="instead, delete PENDING per-tenant/instance noise hosts")
+    ppr.add_argument("--yes", action="store_true", help="skip the confirm prompt")
+    return p
+
+
+_DISPATCH = {
+    "doctor": cmd_doctor, "radar-register": cmd_radar_register,
+    "artex-setup": cmd_artex_setup, "poll": cmd_poll, "list": cmd_list,
+    "show": cmd_show, "approve": cmd_approve, "reject": cmd_reject,
+    "status": cmd_status, "resolve": cmd_resolve,
+    "delete": cmd_delete, "prune": cmd_prune,
+}
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = Config.load(args.env)
+    try:
+        return _DISPATCH[args.cmd](cfg, args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

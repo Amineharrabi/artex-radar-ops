@@ -1,0 +1,180 @@
+"""Configuration, loaded from environment (and an optional .env file).
+
+No third-party settings library — a tiny .env parser keeps the dependency
+surface to just httpx. All knobs are prefixed so they can live alongside the
+ARTEX and Radar env without collision.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv(path: str | os.PathLike[str]) -> None:
+    """Minimal .env loader: KEY=VALUE lines, # comments, optional quotes.
+
+    Does not override variables already present in the real environment.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def _bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _list(name: str) -> list[str]:
+    v = os.environ.get(name, "").strip()
+    if not v:
+        return []
+    return [x.strip() for x in v.split(",") if x.strip()]
+
+
+# Goal text sent to ARTEX. MUST be >= 80 chars AND contain a URL/host so the
+# server-side goal gate (server/goal_gate.go, goalMinLen=80) accepts it.
+DEFAULT_GOAL_TEMPLATE = (
+    "Authorized bug-bounty assessment of the single in-scope asset {url} "
+    "(program: {program}). Enumerate the host, validate genuinely exploitable "
+    "issues with minimal proof, capture concise evidence, and stop. Stay strictly "
+    "within this one asset and do not pivot to any other host."
+)
+
+
+@dataclass
+class Config:
+    # --- Bounty Radar (remote, on Exoscale) ---
+    radar_base_url: str = ""
+    radar_api_key: str = ""
+    radar_min_score: int = 40
+    radar_novelty: str = "new"          # new | unverified | "" (any)
+    radar_platforms: list[str] = field(default_factory=list)
+    radar_program_ids: list[str] = field(default_factory=list)
+    radar_poll_interval: int = 300      # seconds
+    radar_page_limit: int = 200
+    drop_noise: bool = True             # skip per-tenant/instance CT noise at poll time
+    noise_extra_patterns: list[str] = field(default_factory=list)
+
+    # --- ARTEX (local, loopback) ---
+    artex_base_url: str = "http://127.0.0.1:8787"
+    artex_username: str = "ARTEX"       # ARTEX requires this exact username
+    artex_password: str = ""
+    artex_setup_token: str = ""         # first-run only (printed to ARTEX stderr)
+    artex_verify_tls: bool = True
+
+    # --- Kimi LLM profile inside ARTEX ---
+    llm_profile_name: str = "kimi"
+    llm_profile_ids: list[str] = field(default_factory=list)  # override; else resolve by name
+    kimi_api_key: str = ""              # Kimi Code Console key (used only to create the profile)
+    kimi_base_url: str = "https://api.kimi.ai/coding/"        # overseas endpoint
+    kimi_model: str = "k3.1-pro"
+    kimi_thinking_type: str = "enabled"  # k3.1-pro REQUIRES thinking on (400 otherwise)
+    kimi_reasoning_effort: str = "high"
+    kimi_context_window_k: int = 256
+    kimi_max_tokens: int = 32000
+
+    # --- glue behaviour ---
+    db_path: str = "glue.db"
+    goal_template: str = DEFAULT_GOAL_TEMPLATE
+    scope_mode: str = "root"            # host | root | program (default scope breadth)
+    # Per-task wall-clock cap (seconds). >0 makes the task bounded AND extendable
+    # in the ARTEX UI ("Extend by 15m" needs a non-zero timeout). 0 = unbounded
+    # (not extendable). Generous by default since quota is not the constraint.
+    task_timeout_seconds: int = 7200    # 2h
+    # The glue already does the human approval + scoping, so ARTEX's own first-touch
+    # gate is redundant friction — off by default. The per-task sandbox + egress
+    # proxy still contain the agent regardless.
+    target_gate: bool = False
+    dry_run: bool = False
+    http_timeout: int = 30
+
+    # --- DNS resolve check (flag + re-check; never auto-reject) ---
+    resolve_enabled: bool = True
+    resolve_recheck_hours: float = 24.0   # keep re-checking unresolved items this long
+    resolve_timeout: int = 5              # per-host DNS timeout (s)
+    resolve_workers: int = 12             # concurrency for a resolve pass
+    resolve_batch: int = 300              # max hosts resolved per poll
+
+    @classmethod
+    def load(cls, env_file: str | None = ".env") -> "Config":
+        if env_file:
+            _load_dotenv(env_file)
+        c = cls()
+        c.radar_base_url = os.environ.get("GLUE_RADAR_BASE_URL", c.radar_base_url).rstrip("/")
+        c.radar_api_key = os.environ.get("GLUE_RADAR_API_KEY", c.radar_api_key)
+        c.radar_min_score = _int("GLUE_RADAR_MIN_SCORE", c.radar_min_score)
+        c.radar_novelty = os.environ.get("GLUE_RADAR_NOVELTY", c.radar_novelty)
+        c.radar_platforms = _list("GLUE_RADAR_PLATFORMS") or c.radar_platforms
+        c.radar_program_ids = _list("GLUE_RADAR_PROGRAM_IDS") or c.radar_program_ids
+        c.radar_poll_interval = _int("GLUE_RADAR_POLL_INTERVAL", c.radar_poll_interval)
+        c.radar_page_limit = _int("GLUE_RADAR_PAGE_LIMIT", c.radar_page_limit)
+        c.drop_noise = _bool("GLUE_DROP_NOISE", c.drop_noise)
+        c.noise_extra_patterns = _list("GLUE_NOISE_PATTERNS") or c.noise_extra_patterns
+
+        c.artex_base_url = os.environ.get("GLUE_ARTEX_BASE_URL", c.artex_base_url).rstrip("/")
+        c.artex_username = os.environ.get("GLUE_ARTEX_USERNAME", c.artex_username)
+        c.artex_password = os.environ.get("GLUE_ARTEX_PASSWORD", c.artex_password)
+        c.artex_setup_token = os.environ.get("GLUE_ARTEX_SETUP_TOKEN", c.artex_setup_token)
+        c.artex_verify_tls = _bool("GLUE_ARTEX_VERIFY_TLS", c.artex_verify_tls)
+
+        c.llm_profile_name = os.environ.get("GLUE_LLM_PROFILE_NAME", c.llm_profile_name)
+        c.llm_profile_ids = _list("GLUE_LLM_PROFILE_IDS") or c.llm_profile_ids
+        c.kimi_api_key = os.environ.get("GLUE_KIMI_API_KEY", c.kimi_api_key)
+        c.kimi_base_url = os.environ.get("GLUE_KIMI_BASE_URL", c.kimi_base_url)
+        c.kimi_model = os.environ.get("GLUE_KIMI_MODEL", c.kimi_model)
+        c.kimi_thinking_type = os.environ.get("GLUE_KIMI_THINKING_TYPE", c.kimi_thinking_type)
+        c.kimi_reasoning_effort = os.environ.get("GLUE_KIMI_REASONING_EFFORT", c.kimi_reasoning_effort)
+        c.kimi_context_window_k = _int("GLUE_KIMI_CONTEXT_WINDOW_K", c.kimi_context_window_k)
+        c.kimi_max_tokens = _int("GLUE_KIMI_MAX_TOKENS", c.kimi_max_tokens)
+
+        c.db_path = os.environ.get("GLUE_DB_PATH", c.db_path)
+        c.goal_template = os.environ.get("GLUE_GOAL_TEMPLATE", c.goal_template)
+        mode = os.environ.get("GLUE_SCOPE_MODE", c.scope_mode).strip().lower()
+        c.scope_mode = mode if mode in ("host", "root", "program") else "root"
+        c.target_gate = _bool("GLUE_TARGET_GATE", c.target_gate)
+        c.task_timeout_seconds = _int("GLUE_TASK_TIMEOUT_SECONDS", c.task_timeout_seconds)
+        c.dry_run = _bool("GLUE_DRY_RUN", c.dry_run)
+        c.http_timeout = _int("GLUE_HTTP_TIMEOUT", c.http_timeout)
+
+        c.resolve_enabled = _bool("GLUE_RESOLVE_ENABLED", c.resolve_enabled)
+        try:
+            c.resolve_recheck_hours = float(
+                os.environ.get("GLUE_RESOLVE_RECHECK_HOURS", "") or c.resolve_recheck_hours)
+        except ValueError:
+            pass
+        c.resolve_timeout = _int("GLUE_RESOLVE_TIMEOUT", c.resolve_timeout)
+        c.resolve_workers = _int("GLUE_RESOLVE_WORKERS", c.resolve_workers)
+        c.resolve_batch = _int("GLUE_RESOLVE_BATCH", c.resolve_batch)
+        return c
+
+    def require_radar(self) -> None:
+        missing = [n for n, v in (("GLUE_RADAR_BASE_URL", self.radar_base_url),
+                                   ("GLUE_RADAR_API_KEY", self.radar_api_key)) if not v]
+        if missing:
+            raise SystemExit(f"missing required config: {', '.join(missing)}")
+
+    def require_artex(self) -> None:
+        if not self.artex_base_url:
+            raise SystemExit("missing required config: GLUE_ARTEX_BASE_URL")
+        if not self.artex_password:
+            raise SystemExit("missing required config: GLUE_ARTEX_PASSWORD")

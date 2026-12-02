@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars and fill in. Keep terraform.tfvars and *.tfstate out of git.
+# Prefer exporting credentials instead of putting them here:
+#   export EXOSCALE_API_KEY=...    export EXOSCALE_API_SECRET=...
+#   export TF_VAR_exoscale_api_key=$EXOSCALE_API_KEY
+#   export TF_VAR_exoscale_api_secret=$EXOSCALE_API_SECRET
+
+zone          = "de-fra-1"
+instance_type = "standard.large" # 8 GB; bump to standard.extra-large for heavy CT volume
+disk_size     = 80
+
+# Your SSH public key (contents of ~/.ssh/id_ed25519.pub).
+ssh_public_key = "ssh-ed25519 AAAA... you@host"
+
+# Lock SSH + API to your address(es). Find yours: curl -s ifconfig.me
+allowed_cidrs = ["203.0.113.10/32"]
+
+# Optional: a domain you control, pointed at the instance, for HTTPS on the API.
+# Leave "" to expose the API on :8000 over HTTP to allowed_cidrs only.
+radar_domain = ""
+
+# Long random admin token for Radar's /admin API: openssl rand -hex 24
+radar_admin_token = "REPLACE_WITH_openssl_rand_hex_24"
+
+radar_user_agent = "your-handle (bugbounty recon)"
+
+# radar_repo_ref = "main"

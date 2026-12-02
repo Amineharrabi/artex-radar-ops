@@ -1,0 +1,109 @@
+#cloud-config
+# Bootstraps a Bounty Radar node: Docker infra (Kafka/Redis/Mongo/certstream)
+# + the Python pipeline under systemd, optionally TLS-fronted by Caddy.
+package_update: true
+package_upgrade: true
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - python3-venv
+  - python3-pip
+  - ufw
+
+write_files:
+  - path: /opt/bounty-radar/.env.bootstrap
+    permissions: "0640"
+    content: |
+      # Written by cloud-init. Infra runs on this host; the pipeline talks to it on localhost.
+      KAFKA_BOOTSTRAP=localhost:9092
+      REDIS_URL=redis://localhost:6379/0
+      MONGO_URL=mongodb://localhost:27017
+      MONGO_DB=bountyradar
+      CERTSTREAM_URL=ws://localhost:8080/
+      ADMIN_TOKEN=${admin_token}
+      USER_AGENT=${user_agent}
+      PUBLIC_BASE_URL=${public_base}
+      ALLOW_PRIVATE_WEBHOOKS=false
+
+  - path: /etc/systemd/system/bounty-radar.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Bounty Radar pipeline (run_all.py)
+      After=docker.service network-online.target
+      Requires=docker.service
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/bounty-radar
+      ExecStart=/opt/bounty-radar/.venv/bin/python /opt/bounty-radar/scripts/run_all.py
+      Restart=always
+      RestartSec=10
+      User=root
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /opt/bounty-radar/Caddyfile
+    permissions: "0644"
+    content: |
+      ${domain} {
+        reverse_proxy 127.0.0.1:8000
+      }
+
+  - path: /etc/systemd/system/caddy-radar.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Caddy TLS proxy for Radar API
+      After=docker.service bounty-radar.service
+      Requires=docker.service
+      [Service]
+      Type=simple
+      ExecStartPre=-/usr/bin/docker rm -f caddy-radar
+      ExecStart=/usr/bin/docker run --rm --name caddy-radar --network host \
+        -v /opt/bounty-radar/Caddyfile:/etc/caddy/Caddyfile:ro \
+        -v caddy_data:/data -v caddy_config:/config \
+        docker.io/library/caddy:2
+      ExecStop=/usr/bin/docker rm -f caddy-radar
+      Restart=always
+      RestartSec=10
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # --- Docker ---
+  - curl -fsSL https://get.docker.com | sh
+  - systemctl enable --now docker
+
+  # --- Fetch Radar ---
+  - git clone --branch ${repo_ref} --depth 1 ${repo_url} /opt/bounty-radar/src
+  - cp -r /opt/bounty-radar/src/. /opt/bounty-radar/
+  - rm -rf /opt/bounty-radar/src
+
+  # --- Resolve public IP into PUBLIC_BASE_URL (no-domain path) ---
+  - PUBIP=$(curl -s --max-time 5 http://169.254.169.254/latest/meta-data/public-ipv4 || curl -s ifconfig.me)
+  - sed -i "s/PUBLIC_IP/$${PUBIP}/g" /opt/bounty-radar/.env.bootstrap
+  - cp /opt/bounty-radar/.env.bootstrap /opt/bounty-radar/.env
+
+  # --- Infra: Kafka (+topics), Redis, Mongo, certstream ---
+  - cd /opt/bounty-radar && docker compose up -d
+
+  # --- Python pipeline ---
+  - python3 -m venv /opt/bounty-radar/.venv
+  - /opt/bounty-radar/.venv/bin/pip install --upgrade pip
+  - cd /opt/bounty-radar && /opt/bounty-radar/.venv/bin/pip install .
+  - sleep 20   # let Kafka finish creating topics before the consumers connect
+  - systemctl enable --now bounty-radar.service
+
+  # --- TLS front (only when a domain was provided) ---
+  - if [ -n "${domain}" ]; then systemctl enable --now caddy-radar.service; fi
+
+  # --- Host firewall backstop (security group is primary) ---
+  - ufw --force reset
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - if [ -n "${domain}" ]; then ufw allow 80/tcp; ufw allow 443/tcp; else ufw allow 8000/tcp; fi
+  - ufw --force enable
+
+final_message: "Bounty Radar bootstrap complete after $UPTIME s"

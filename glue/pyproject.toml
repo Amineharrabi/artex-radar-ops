@@ -1,0 +1,26 @@
+[project]
+name = "artex-radar-glue"
+version = "0.1.0"
+description = "Human-gated bridge from Bounty Radar discoveries to ARTEX pentest tasks"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27,<0.29",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<9",
+]
+
+[project.scripts]
+glue = "artex_radar_glue.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["artex_radar_glue"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
