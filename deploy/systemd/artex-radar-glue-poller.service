@@ -1,6 +1,7 @@
 # Runs the glue POLLER on the ARTEX host: pulls new in-scope hosts from Radar
-# into the local pending queue. It never dispatches to ARTEX — approval is a
-# separate, manual `glue approve`. Install:
+# into the local pending queue. By default approval is a separate, manual
+# `glue approve`; set GLUE_AUTO_APPROVE=true in the .env to also auto-dispatch
+# qualifying PUBLIC candidates each poll (see README "Auto-approve"). Install:
 #
 #   sudo cp artex-radar-glue-poller.service /etc/systemd/system/
 #   # edit the paths/User below to match your install, then:
@@ -8,7 +9,7 @@
 #
 # Assumes the glue is installed in a venv and its .env lives in WorkingDirectory.
 [Unit]
-Description=ARTEX<-Radar glue poller (discovery -> pending queue; no dispatch)
+Description=ARTEX<-Radar glue poller (discovery -> queue; optional auto-approve dispatch)
 After=network-online.target
 Wants=network-online.target
 

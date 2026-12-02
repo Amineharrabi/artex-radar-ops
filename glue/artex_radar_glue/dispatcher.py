@@ -18,7 +18,8 @@ from typing import Optional
 from .artex_client import ArtexClient
 from .config import Config
 from .radar_client import RadarClient
-from .store import STATUS_DISPATCHED, STATUS_FAILED, PendingItem, Store
+from .store import (STATUS_APPROVED, STATUS_DISPATCHED, STATUS_FAILED,
+                    STATUS_PENDING, PendingItem, Store)
 from .targeting import (build_goal, build_scoped_goal, excl_under_root,
                         program_scope_rows, root_scope_row, scope_kind_for,
                         scope_summary)
@@ -146,6 +147,67 @@ def dispatch(cfg: Config, store: Store, artex: ArtexClient, item: PendingItem,
     store.set_status(item.hit_id, STATUS_DISPATCHED, task_id=task_id,
                      decided_by=decided_by)
     return DispatchResult(task_id=task_id, plan=plan)
+
+
+def auto_approve_ok(cfg: Config, item: PendingItem) -> bool:
+    """Non-RoE gate for unattended dispatch (pure, no I/O). All must hold.
+
+    The RoE check needs the raw hit, so it is applied separately in
+    `auto_approve_pending`; this predicate is what the unit tests pin.
+    """
+    if item.status != STATUS_PENDING:
+        return False
+    if cfg.auto_approve_require_public and item.resolve_status != "public":
+        return False
+    if item.score < cfg.auto_approve_min_score:
+        return False
+    if cfg.auto_approve_programs and item.program_id not in cfg.auto_approve_programs:
+        return False
+    return True
+
+
+def auto_approve_pending(cfg: Config, store: Store, artex: ArtexClient,
+                         radar: Optional[RadarClient] = None, *,
+                         log=lambda *_a: None) -> list[DispatchResult]:
+    """Dispatch the newest qualifying pending items with NO human gate.
+
+    Returns the DispatchResults actually created. Honors the per-poll cap, the
+    RoE requirement (skip platforms whose traffic cannot be tagged) and dry_run
+    (log only). Each dispatch failure is isolated — the item is marked 'failed'
+    inside dispatch() and the loop continues, so one bad host never stalls the
+    rest, and a 'failed' item is never retried automatically (operator inspects).
+    """
+    if not cfg.auto_approve:
+        return []
+    mode = cfg.auto_approve_scope or cfg.scope_mode
+    picked: list[PendingItem] = []
+    # Newest first (matches the queue's default sort); cap the batch.
+    for it in store.list(status=STATUS_PENDING, limit=1_000_000, sort="date"):
+        if not auto_approve_ok(cfg, it):
+            continue
+        if cfg.auto_approve_require_roe and not compliance_suffix(cfg, _hit_from_item(store, it)):
+            continue
+        picked.append(it)
+        if len(picked) >= cfg.auto_approve_max_per_poll:
+            break
+
+    if cfg.dry_run:
+        for it in picked:
+            log(f"[auto:DRY] would dispatch {it.host} (score {it.score}, {it.platform})")
+        return []
+
+    results: list[DispatchResult] = []
+    for it in picked:
+        try:
+            hit = _hit_from_item(store, it)
+            plan = plan_scope(cfg, hit, mode, radar=radar)
+            store.set_status(it.hit_id, STATUS_APPROVED, decided_by="auto")
+            res = dispatch(cfg, store, artex, it, plan, decided_by="auto")
+            results.append(res)
+            log(f"[auto] {it.host} -> ARTEX task {res.task_id} [{plan.mode}] {plan.summary}")
+        except Exception as e:  # isolate: dispatch() already marked it 'failed'
+            log(f"[auto] FAILED {it.host}: {str(e)[:160]}")
+    return results
 
 
 def _hit_from_item(store: Store, item: PendingItem) -> dict:

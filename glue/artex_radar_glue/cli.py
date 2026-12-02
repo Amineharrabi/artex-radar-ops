@@ -7,6 +7,7 @@
     glue list [--status S]      show queued items (default: pending)
     glue show <id>              full detail for one item (optional; approve shows it too)
     glue approve <id> [--yes]   review inline + y/N, then dispatch to ARTEX (--yes skips the prompt)
+    glue auto-approve [--limit] dispatch qualifying PUBLIC candidates now, no prompt (see GLUE_AUTO_APPROVE_*)
     glue reject <id> [--note]   decline a host
     glue status <id>            ARTEX task status + findings for a dispatched item
     glue delete <id>            remove one item from the queue
@@ -22,8 +23,8 @@ from typing import Optional
 
 from .artex_client import ArtexClient
 from .config import Config
-from .dispatcher import (_hit_from_item, compliance_suffix, dispatch,
-                         plan_scope, resolve_profile_ids)
+from .dispatcher import (_hit_from_item, auto_approve_pending, compliance_suffix,
+                         dispatch, plan_scope, resolve_profile_ids)
 from .noise import is_noise
 from .poller import poll_once, resolve_pending, run_forever
 from .radar_client import RadarClient
@@ -151,6 +152,12 @@ def cmd_artex_setup(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_poll(cfg: Config, args: argparse.Namespace) -> int:
+    # The poller runs as a daemon whose stdout goes to journald; line-buffer it so
+    # [poller]/[auto] lines appear live instead of sitting in a block buffer.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     store = _open_store(cfg)
     try:
         with _radar(cfg) as r:
@@ -301,6 +308,46 @@ def cmd_approve(cfg: Config, args: argparse.Namespace) -> int:
         print(f"dispatched -> ARTEX task {res.task_id}  "
               f"scope[{res.plan.mode}]: {res.plan.summary}")
         print(f"track with:  glue status {_short(it.hit_id)}")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_auto_approve(cfg: Config, args: argparse.Namespace) -> int:
+    # Explicit invocation: run a pass even if the daemon flag is off.
+    cfg.auto_approve = True
+    if args.limit is not None:
+        cfg.auto_approve_max_per_poll = args.limit
+    if args.scope:
+        cfg.auto_approve_scope = args.scope
+    store = _open_store(cfg)
+    try:
+        mode = cfg.auto_approve_scope or cfg.scope_mode
+        radar = None
+        if mode != "host":
+            cfg.require_radar()
+            radar = RadarClient(cfg.radar_base_url, cfg.radar_api_key,
+                                timeout=cfg.http_timeout)
+        try:
+            with _artex(cfg) as a:
+                results = auto_approve_pending(cfg, store, a, radar, log=print)
+        finally:
+            if radar is not None:
+                radar.close()
+        if cfg.dry_run:
+            return 0  # auto_approve_pending already logged the would-dispatch list
+        if not results:
+            print(f"no qualifying candidates (need: pending, "
+                  f"{'public DNS, ' if cfg.auto_approve_require_public else ''}"
+                  f"score>={cfg.auto_approve_min_score}"
+                  + (", RoE-taggable platform" if cfg.auto_approve_require_roe else "")
+                  + (f", program in {cfg.auto_approve_programs}" if cfg.auto_approve_programs else "")
+                  + ").")
+        else:
+            print(f"auto-approved + dispatched {len(results)} host(s):")
+            for r in results:
+                print(f"  task {r.task_id}  [{r.plan.mode}] {r.plan.summary}")
+            print("track with:  glue status <id>")
     finally:
         store.close()
     return 0
@@ -458,6 +505,13 @@ def build_parser() -> argparse.ArgumentParser:
     pap.add_argument("--yes", action="store_true", help="skip the interactive confirm")
     pap.add_argument("--by", default="operator")
 
+    pau = sub.add_parser("auto-approve",
+                         help="dispatch qualifying PUBLIC candidates now, no prompt")
+    pau.add_argument("--limit", type=int, default=None,
+                     help="max to dispatch this pass (overrides GLUE_AUTO_APPROVE_MAX_PER_POLL)")
+    pau.add_argument("--scope", choices=["host", "root", "program"], default=None,
+                     help="scope breadth for the dispatched tasks (default: GLUE_SCOPE_MODE)")
+
     prj = sub.add_parser("reject", help="decline a host")
     prj.add_argument("id")
     prj.add_argument("--note", default="")
@@ -484,7 +538,8 @@ def build_parser() -> argparse.ArgumentParser:
 _DISPATCH = {
     "doctor": cmd_doctor, "radar-register": cmd_radar_register,
     "artex-setup": cmd_artex_setup, "poll": cmd_poll, "list": cmd_list,
-    "show": cmd_show, "approve": cmd_approve, "reject": cmd_reject,
+    "show": cmd_show, "approve": cmd_approve, "auto-approve": cmd_auto_approve,
+    "reject": cmd_reject,
     "status": cmd_status, "resolve": cmd_resolve,
     "delete": cmd_delete, "prune": cmd_prune,
 }

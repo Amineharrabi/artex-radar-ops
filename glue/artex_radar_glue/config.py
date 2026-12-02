@@ -115,6 +115,21 @@ class Config:
     dry_run: bool = False
     http_timeout: int = 30
 
+    # --- auto-approve (optional: dispatch good candidates WITHOUT the manual gate) ---
+    # OFF by default. When on, the poller auto-approves + dispatches pending items
+    # that resolve to a public IP and clear the gates below, with NO human policy
+    # review. Radar cannot tell you whether a program permits automated testing, so
+    # only enable this for programs you have confirmed allow it (optionally pin that
+    # set with auto_approve_programs). Scope-pinning, the RoE tag and ARTEX's egress
+    # wall still apply; the human policy check does not. All reversible via the flag.
+    auto_approve: bool = False
+    auto_approve_min_score: int = 40          # score floor (default = queue min_score)
+    auto_approve_require_public: bool = True  # only resolvable (public DNS) hosts
+    auto_approve_require_roe: bool = True      # skip platforms with no identity handle set
+    auto_approve_max_per_poll: int = 3         # throttle: max dispatches per poll cycle
+    auto_approve_scope: str = ""               # "" = use scope_mode; else host|root|program
+    auto_approve_programs: list[str] = field(default_factory=list)  # allowlist; empty = all
+
     # --- DNS resolve check (flag + re-check; never auto-reject) ---
     resolve_enabled: bool = True
     resolve_recheck_hours: float = 24.0   # keep re-checking unresolved items this long
@@ -165,6 +180,15 @@ class Config:
         c.task_timeout_seconds = _int("GLUE_TASK_TIMEOUT_SECONDS", c.task_timeout_seconds)
         c.dry_run = _bool("GLUE_DRY_RUN", c.dry_run)
         c.http_timeout = _int("GLUE_HTTP_TIMEOUT", c.http_timeout)
+
+        c.auto_approve = _bool("GLUE_AUTO_APPROVE", c.auto_approve)
+        c.auto_approve_min_score = _int("GLUE_AUTO_APPROVE_MIN_SCORE", c.auto_approve_min_score)
+        c.auto_approve_require_public = _bool("GLUE_AUTO_APPROVE_REQUIRE_PUBLIC", c.auto_approve_require_public)
+        c.auto_approve_require_roe = _bool("GLUE_AUTO_APPROVE_REQUIRE_ROE", c.auto_approve_require_roe)
+        c.auto_approve_max_per_poll = _int("GLUE_AUTO_APPROVE_MAX_PER_POLL", c.auto_approve_max_per_poll)
+        ascope = os.environ.get("GLUE_AUTO_APPROVE_SCOPE", c.auto_approve_scope).strip().lower()
+        c.auto_approve_scope = ascope if ascope in ("host", "root", "program") else ""
+        c.auto_approve_programs = _list("GLUE_AUTO_APPROVE_PROGRAMS") or c.auto_approve_programs
 
         c.resolve_enabled = _bool("GLUE_RESOLVE_ENABLED", c.resolve_enabled)
         try:

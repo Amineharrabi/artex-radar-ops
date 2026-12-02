@@ -1,7 +1,10 @@
 """Poller: pull new in-scope hosts from Radar into the local pending queue.
 
-Never contacts ARTEX. Its only job is discovery -> queue. Everything that can
-touch a target happens later, behind the operator's `approve`.
+Its core job is discovery -> queue; everything that can touch a target happens
+later, behind the operator's `approve`. The ONE exception is opt-in auto-approve
+(cfg.auto_approve, OFF by default): when enabled, run_forever runs an unattended
+dispatch pass after each poll (see dispatcher.auto_approve_pending). With the flag
+off the poller never contacts ARTEX.
 """
 from __future__ import annotations
 
@@ -9,7 +12,9 @@ import os
 import time
 from dataclasses import dataclass, field
 
+from .artex_client import ArtexClient
 from .config import Config
+from .dispatcher import auto_approve_pending
 from .noise import is_noise
 from .radar_client import RadarClient
 from .resolve import resolve_many
@@ -100,9 +105,27 @@ def poll_once(cfg: Config, store: Store, radar: RadarClient) -> PollResult:
                       resolved=resolved, dropped_noise=dropped)
 
 
+def _auto_approve_pass(cfg: Config, store: Store, radar: RadarClient, log) -> None:
+    """One unattended dispatch pass (opt-in). A fresh ARTEX client per pass keeps
+    the JWT valid over a long-running daemon; any error is logged, never fatal."""
+    cfg.require_artex()
+    with ArtexClient(cfg.artex_base_url, cfg.artex_username, cfg.artex_password,
+                     timeout=cfg.http_timeout, verify=cfg.artex_verify_tls) as a:
+        done = auto_approve_pending(cfg, store, a, radar, log=log)
+    if done:
+        log(f"[poller] auto-approved + dispatched {len(done)} host(s)")
+
+
 def run_forever(cfg: Config, store: Store, radar: RadarClient, *, log=print) -> None:
+    auto = " auto-approve=ON" if cfg.auto_approve else ""
     log(f"[poller] polling {cfg.radar_base_url} every {cfg.radar_poll_interval}s "
-        f"(min_score={cfg.radar_min_score}, novelty={cfg.radar_novelty or 'any'})")
+        f"(min_score={cfg.radar_min_score}, novelty={cfg.radar_novelty or 'any'}){auto}")
+    if cfg.auto_approve:
+        log(f"[poller] auto-approve: public-only={cfg.auto_approve_require_public}, "
+            f"min_score={cfg.auto_approve_min_score}, roe_required={cfg.auto_approve_require_roe}, "
+            f"max/poll={cfg.auto_approve_max_per_poll}, "
+            f"scope={cfg.auto_approve_scope or cfg.scope_mode}, "
+            f"programs={cfg.auto_approve_programs or 'ALL'}")
     while True:
         try:
             res = poll_once(cfg, store, radar)
@@ -116,6 +139,8 @@ def run_forever(cfg: Config, store: Store, radar: RadarClient, *, log=print) -> 
                     parts.append("resolved " + ", ".join(
                         f"{k}={v}" for k, v in sorted(res.resolved.items())))
                 log("[poller] " + "; ".join(parts))
+            if cfg.auto_approve:
+                _auto_approve_pass(cfg, store, radar, log)
         except Exception as e:  # keep the daemon alive across transient errors
             log(f"[poller] error: {e}")
         time.sleep(cfg.radar_poll_interval)

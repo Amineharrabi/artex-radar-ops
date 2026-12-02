@@ -74,6 +74,7 @@ glue show <id>            # host, program, POLICY URL, derived scope + goal, DNS
 #   ↑ open the policy URL. Confirm the host is in LIVE scope AND the program
 #     PERMITS automated testing. Radar cannot tell you this.
 glue approve <id>         # the GATE (one-step y/N); adds scope + dispatches to ARTEX
+glue auto-approve [--limit N] [--scope ...]   # dispatch qualifying PUBLIC candidates now, NO prompt
 glue status <id> --findings   # ARTEX task status + findings
 glue reject <id> --note "out of scope"
 glue resolve              # run a DNS resolve / re-check pass now
@@ -137,6 +138,37 @@ ARTEX box (all reversible):
    (`PUT /api/settings {traffic_capture:false}`) until the CA is baked into the
    worker (same "worker missing files" class — a good upstream task, see
    `docs/HANDOFF-traffic-identification.md`).
+
+### Auto-approve (glue-side, opt-in — removes the human approval gate)
+
+`GLUE_AUTO_APPROVE=true` makes the **poller** dispatch good candidates with no
+`glue approve` step: after each poll it auto-approves the newest pending items that
+clear the gates below and sends them to ARTEX (`decided_by=auto`). **Enabled on the
+live box 2026-12-02** (`~/glue/.env`), currently acting on hackerone hosts (the only
+platform with an identity handle set). Toggle off by setting `GLUE_AUTO_APPROVE=false`
+and restarting the poller. Gates (all `GLUE_AUTO_APPROVE_*`, defaults shown):
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `GLUE_AUTO_APPROVE` | `false` | master switch |
+| `..._REQUIRE_PUBLIC` | `true` | only resolvable (public DNS) hosts — the "good candidate" filter |
+| `..._MIN_SCORE` | `40` | score floor (= the queue's own min, so "resolvable" is the real filter) |
+| `..._REQUIRE_ROE` | `true` | skip platforms with no identity handle (never fire untagged traffic) |
+| `..._MAX_PER_POLL` | `3` | throttle: max dispatches per 300s poll (drains the backlog gradually, caps quota/ARTEX load) |
+| `..._SCOPE` | `GLUE_SCOPE_MODE` | scope breadth (`host`/`root`/`program`) for auto tasks |
+| `..._PROGRAMS` | `` (all) | comma allowlist of `program_id`s — pin auto-approve to programs you've vetted |
+
+`glue auto-approve [--limit N] [--scope ...]` runs one pass on demand (handy to drain
+the backlog or test); `GLUE_DRY_RUN=true glue auto-approve` lists what *would* go
+without dispatching.
+
+**The safety trade-off (by design):** auto-approve removes the one human check Radar
+can't do for you — *does this program permit automated testing?* Scope-pinning, the
+RoE identity tag and ARTEX's egress wall still apply, but the policy read does not.
+Mitigate by vetting programs and pinning `GLUE_AUTO_APPROVE_PROGRAMS`, or keep the
+rate low and watch `glue list --status dispatched`. Restarting the poller is a
+password-sudo action on the home box; since the service runs as `amine` with
+`Restart=always`, `pkill -TERM -f 'radar_glue poll'` (no sudo) forces a config reload.
 
 **One operator-pause path remains by design:** ARTEX's engine still halts a run if
 it detects a tight poll-loop / sweep-loop (anti-infinite-loop safety; it records a
