@@ -25,9 +25,32 @@ def _load_dotenv(path: str | os.PathLike[str]) -> None:
             continue
         key, _, val = line.partition("=")
         key = key.strip()
-        val = val.strip().strip('"').strip("'")
+        val = _strip_env_value(val.strip())
         if key and key not in os.environ:
             os.environ[key] = val
+
+
+def _strip_env_value(val: str) -> str:
+    """Normalize a raw .env value: quotes and (unquoted) inline comments.
+
+    A quoted value keeps everything inside the quotes verbatim, so a '#' in a
+    secret or URL survives. An unquoted value is truncated at the first '#'
+    that follows whitespace -- i.e. `true   # note` -> `true`, while
+    `http://h#frag` and `br_ab#cd` (no space before '#') are left intact.
+    Without this, a trailing comment became part of the value and silently
+    turned a flag like GLUE_REQUIRE_PAID=true into a non-truthy string.
+    """
+    if val[:1] in ('"', "'"):
+        q = val[0]
+        end = val.find(q, 1)
+        if end != -1:
+            return val[1:end]
+        return val[1:]
+    for i, ch in enumerate(val):
+        if ch == "#" and i > 0 and val[i - 1] in " \t":
+            val = val[:i]
+            break
+    return val.strip()
 
 
 def _bool(name: str, default: bool) -> bool:

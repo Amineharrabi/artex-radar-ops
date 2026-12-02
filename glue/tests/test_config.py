@@ -1,4 +1,37 @@
-from artex_radar_glue.config import Config
+from artex_radar_glue.config import Config, _strip_env_value
+
+
+def test_strip_env_value_inline_comment():
+    # The bug: a trailing comment became part of the value, turning a truthy
+    # flag into a non-truthy string and silently disabling it.
+    assert _strip_env_value("true          # no charity work") == "true"
+    assert _strip_env_value("true\t# tab-prefixed comment") == "true"
+    assert _strip_env_value("true") == "true"
+    # A '#' with no preceding whitespace is part of the value (URLs, keys).
+    assert _strip_env_value("http://h/p#frag") == "http://h/p#frag"
+    assert _strip_env_value("br_abc#def") == "br_abc#def"
+    # Quoted values keep everything inside the quotes, '#' included.
+    assert _strip_env_value('"sekret#1 # not a comment"') == "sekret#1 # not a comment"
+    assert _strip_env_value("'val'") == "val"
+
+
+def test_dotenv_inline_comment_keeps_flag_truthy(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "GLUE_REQUIRE_PAID=true          # no charity work\n"
+        "GLUE_RADAR_BASE_URL=https://radar.test/\n",
+        encoding="utf-8",
+    )
+    import os
+    for k in ("GLUE_REQUIRE_PAID", "GLUE_RADAR_BASE_URL"):
+        os.environ.pop(k, None)
+    try:
+        cfg = Config.load(env_file=str(env))
+        assert cfg.require_paid is True
+        assert cfg.radar_base_url == "https://radar.test"
+    finally:
+        for k in ("GLUE_REQUIRE_PAID", "GLUE_RADAR_BASE_URL"):
+            os.environ.pop(k, None)
 
 
 def test_env_overrides(monkeypatch):
