@@ -81,6 +81,7 @@ glue resolve              # run a DNS resolve / re-check pass now
 glue delete <id>          # drop one item from the queue (e.g. after approving)
 glue prune                # drop decided (dispatched+rejected) items
 glue prune --noise        # drop queued noise (CI/preview/UUID/EC2-id hosts)
+glue reap [--dry-run]     # reclaim leaked Docker sandboxes of non-running ARTEX tasks (cron'd every 10m)
 ```
 
 - **Sorting is by date, not score** (`store.list(sort="date")` is the default;
@@ -155,6 +156,7 @@ and restarting the poller. Gates (all `GLUE_AUTO_APPROVE_*`, defaults shown):
 | `..._MIN_SCORE` | `40` | score floor (= the queue's own min, so "resolvable" is the real filter) |
 | `..._REQUIRE_ROE` | `true` | skip platforms with no identity handle (never fire untagged traffic) |
 | `..._MAX_PER_POLL` | `3` | throttle: max dispatches per 300s poll (drains the backlog gradually, caps quota/ARTEX load) |
+| `..._MAX_INFLIGHT` | `4` | **capacity gate**: never let more than N ARTEX tasks run at once (each holds a Docker sandbox; a box's address pool is finite). `0` = uncapped. Backlog waits in the pending queue, not as paused tasks. |
 | `..._SCOPE` | `GLUE_SCOPE_MODE` | scope breadth (`host`/`root`/`program`) for auto tasks |
 | `..._PROGRAMS` | `` (all) | comma allowlist of `program_id`s — pin auto-approve to programs you've vetted |
 
@@ -179,6 +181,35 @@ task ever stalls on it.
 `deploy/remote/agents_audit.py` dumps every agent's prompt state (ask_operator
 count, never-ask flag, scope-guard flag) and recent tasks with timestamps — run it
 first when diagnosing autonomy/handoff behavior.
+
+### Sandbox leak + the reaper (why tasks paused ~30s into creation)
+
+**Symptom:** every new ARTEX task gets auto-paused ~30s after creation; `glue list
+--status dispatched` keeps growing but nothing makes progress.
+
+**Root cause (ARTEX-side):** ARTEX creates a per-task Docker network (`artex-task-N`)
+plus worker/proxy containers, but **never tears them down** when a task reaches a
+terminal state (`done`/`timeout`/`failed`) or is paused. The networks accumulate
+until Docker's default address pool (~31 `/24`s) is **fully subnetted** — after which
+every *new* task fails `network create` ("all predefined address pools have been
+fully subnetted") and the orchestrator pauses it ~30s in. It is **not** a Kafka or a
+goal/scope problem; check `docker network ls | grep -c artex-task-` vs
+`docker network ls -q | wc -l`.
+
+**Two durable glue-side mitigations (both live 2026-12-02):**
+1. **Capacity gate** (`GLUE_AUTO_APPROVE_MAX_INFLIGHT=4`): the poller reads
+   `active_task_count()` before each auto-approve pass and dispatches only up to the
+   free headroom, so it never floods one box past N concurrent sandboxes. The backlog
+   waits safely in the pending queue.
+2. **Reaper** (`glue reap [--dry-run]`, `glue/artex_radar_glue/maintenance.py`): removes
+   the network + containers of any task ARTEX no longer reports as **running**
+   (terminal, paused, or a 404 orphan). Safe — a paused task's sandbox is recreated by
+   ARTEX on resume. **Runs on `amine`'s crontab every 10 min** (`*/10 * * * * cd
+   $HOME/glue && .venv/bin/python -m artex_radar_glue reap >> $HOME/glue/reap.log 2>&1`);
+   no sudo needed (it only touches `docker`, and `amine` is in the `docker` group).
+
+The proper upstream fix is ARTEX tearing down its own sandbox on a task reaching a
+terminal/paused state (in `sandbox/docker.go`) — until then the reaper reclaims them.
 
 ---
 

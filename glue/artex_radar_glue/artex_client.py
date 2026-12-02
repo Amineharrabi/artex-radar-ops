@@ -197,6 +197,25 @@ class ArtexClient:
         r.raise_for_status()
         return r.json()
 
+    def list_tasks(self) -> list[dict[str, Any]]:
+        r = self._get("/api/tasks")
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list):
+            return data
+        return data.get("tasks") or data.get("items") or []
+
+    # Statuses that do NOT consume a run slot / sandbox (terminal or idle).
+    _INACTIVE_STATUSES = frozenset({
+        "paused", "timeout", "done", "failed", "rejected",
+        "cancelled", "canceled", "error", "stopped", "",
+    })
+
+    def active_task_count(self) -> int:
+        """Tasks currently executing (consuming a run slot + a Docker sandbox)."""
+        return sum(1 for t in self.list_tasks()
+                   if str(t.get("status", "")).lower() not in self._INACTIVE_STATUSES)
+
     def get_findings(self, task_id: str) -> Any:
         r = self._get("/api/exploration/findings", params={"task": task_id})
         r.raise_for_status()

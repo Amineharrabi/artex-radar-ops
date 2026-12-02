@@ -8,6 +8,7 @@
     glue show <id>              full detail for one item (optional; approve shows it too)
     glue approve <id> [--yes]   review inline + y/N, then dispatch to ARTEX (--yes skips the prompt)
     glue auto-approve [--limit] dispatch qualifying PUBLIC candidates now, no prompt (see GLUE_AUTO_APPROVE_*)
+    glue reap [--dry-run]       reclaim leaked Docker sandboxes of non-running ARTEX tasks
     glue reject <id> [--note]   decline a host
     glue status <id>            ARTEX task status + findings for a dispatched item
     glue delete <id>            remove one item from the queue
@@ -25,6 +26,7 @@ from .artex_client import ArtexClient
 from .config import Config
 from .dispatcher import (_hit_from_item, auto_approve_pending, compliance_suffix,
                          dispatch, plan_scope, resolve_profile_ids)
+from .maintenance import reap_sandboxes
 from .noise import is_noise
 from .poller import poll_once, resolve_pending, run_forever
 from .radar_client import RadarClient
@@ -353,6 +355,24 @@ def cmd_auto_approve(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reap(cfg: Config, args: argparse.Namespace) -> int:
+    """Reclaim leaked Docker sandboxes of non-running ARTEX tasks.
+
+    ARTEX never tears its task sandboxes down, so their networks accumulate until
+    the Docker address pool is exhausted and NEW tasks can't get a sandbox (they
+    pause ~30s in). Run this on the ARTEX host (it shells out to `docker`), by
+    cron; `--dry-run` lists what it would remove without touching anything.
+    """
+    cfg.require_artex()
+    reaped = reap_sandboxes(cfg, dry_run=args.dry_run, log=print)
+    verb = "would reap" if args.dry_run else "reaped"
+    if not reaped:
+        print("no leaked sandboxes to reclaim (all task networks belong to running tasks)")
+    else:
+        print(f"{verb} {len(reaped)} sandbox network(s)")
+    return 0
+
+
 def cmd_reject(cfg: Config, args: argparse.Namespace) -> int:
     store = _open_store(cfg)
     try:
@@ -512,6 +532,11 @@ def build_parser() -> argparse.ArgumentParser:
     pau.add_argument("--scope", choices=["host", "root", "program"], default=None,
                      help="scope breadth for the dispatched tasks (default: GLUE_SCOPE_MODE)")
 
+    prp = sub.add_parser("reap",
+                         help="reclaim leaked Docker sandboxes of non-running ARTEX tasks")
+    prp.add_argument("--dry-run", action="store_true",
+                     help="list what would be removed without touching anything")
+
     prj = sub.add_parser("reject", help="decline a host")
     prj.add_argument("id")
     prj.add_argument("--note", default="")
@@ -539,7 +564,7 @@ _DISPATCH = {
     "doctor": cmd_doctor, "radar-register": cmd_radar_register,
     "artex-setup": cmd_artex_setup, "poll": cmd_poll, "list": cmd_list,
     "show": cmd_show, "approve": cmd_approve, "auto-approve": cmd_auto_approve,
-    "reject": cmd_reject,
+    "reap": cmd_reap, "reject": cmd_reject,
     "status": cmd_status, "resolve": cmd_resolve,
     "delete": cmd_delete, "prune": cmd_prune,
 }

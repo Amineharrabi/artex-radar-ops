@@ -127,6 +127,7 @@ class Config:
     auto_approve_require_public: bool = True  # only resolvable (public DNS) hosts
     auto_approve_require_roe: bool = True      # skip platforms with no identity handle set
     auto_approve_max_per_poll: int = 3         # throttle: max dispatches per poll cycle
+    auto_approve_max_inflight: int = 4         # cap concurrent ARTEX tasks (0 = uncapped); don't flood a single box
     auto_approve_scope: str = ""               # "" = use scope_mode; else host|root|program
     auto_approve_programs: list[str] = field(default_factory=list)  # allowlist; empty = all
 
@@ -186,6 +187,7 @@ class Config:
         c.auto_approve_require_public = _bool("GLUE_AUTO_APPROVE_REQUIRE_PUBLIC", c.auto_approve_require_public)
         c.auto_approve_require_roe = _bool("GLUE_AUTO_APPROVE_REQUIRE_ROE", c.auto_approve_require_roe)
         c.auto_approve_max_per_poll = _int("GLUE_AUTO_APPROVE_MAX_PER_POLL", c.auto_approve_max_per_poll)
+        c.auto_approve_max_inflight = _int("GLUE_AUTO_APPROVE_MAX_INFLIGHT", c.auto_approve_max_inflight)
         ascope = os.environ.get("GLUE_AUTO_APPROVE_SCOPE", c.auto_approve_scope).strip().lower()
         c.auto_approve_scope = ascope if ascope in ("host", "root", "program") else ""
         c.auto_approve_programs = _list("GLUE_AUTO_APPROVE_PROGRAMS") or c.auto_approve_programs

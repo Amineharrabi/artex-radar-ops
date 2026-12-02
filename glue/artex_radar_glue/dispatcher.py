@@ -149,6 +149,17 @@ def dispatch(cfg: Config, store: Store, artex: ArtexClient, item: PendingItem,
     return DispatchResult(task_id=task_id, plan=plan)
 
 
+def inflight_cap(max_inflight: int, active: int, max_per_poll: int) -> int:
+    """How many to dispatch this pass given an in-flight cap (0 = uncapped).
+
+    Keeps the number of concurrently-running ARTEX tasks (each holds a Docker
+    sandbox) at or below max_inflight so one box's address pool is never flooded.
+    """
+    if max_inflight <= 0:
+        return max_per_poll
+    return max(0, min(max_per_poll, max_inflight - active))
+
+
 def auto_approve_ok(cfg: Config, item: PendingItem) -> bool:
     """Non-RoE gate for unattended dispatch (pure, no I/O). All must hold.
 
@@ -179,6 +190,20 @@ def auto_approve_pending(cfg: Config, store: Store, artex: ArtexClient,
     """
     if not cfg.auto_approve:
         return []
+    # Capacity gate: never keep more than max_inflight ARTEX tasks running at once
+    # (each holds a Docker sandbox; a single box's address pool is finite). The
+    # backlog waits safely in the pending queue, not as paused ARTEX tasks.
+    cap = cfg.auto_approve_max_per_poll
+    if cfg.auto_approve_max_inflight > 0:
+        try:
+            active = artex.active_task_count()
+        except Exception as e:  # can't read capacity -> don't dispatch blind
+            log(f"[auto] capacity check failed ({str(e)[:80]}); skipping this pass")
+            return []
+        cap = inflight_cap(cfg.auto_approve_max_inflight, active, cfg.auto_approve_max_per_poll)
+        if cap <= 0:
+            log(f"[auto] at capacity ({active}/{cfg.auto_approve_max_inflight} in flight); none dispatched")
+            return []
     mode = cfg.auto_approve_scope or cfg.scope_mode
     picked: list[PendingItem] = []
     # Newest first (matches the queue's default sort); cap the batch.
@@ -188,7 +213,7 @@ def auto_approve_pending(cfg: Config, store: Store, artex: ArtexClient,
         if cfg.auto_approve_require_roe and not compliance_suffix(cfg, _hit_from_item(store, it)):
             continue
         picked.append(it)
-        if len(picked) >= cfg.auto_approve_max_per_poll:
+        if len(picked) >= cap:
             break
 
     if cfg.dry_run:
