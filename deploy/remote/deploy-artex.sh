@@ -43,17 +43,43 @@ fi
 echo "[artex] 3/5 build worker + egress-proxy images (build-only profile)"
 docker compose --profile build-only build artex-worker artex-egress-proxy || fail "build worker/egress-proxy"
 
-# The runner binds only /workspace and /audit into worker containers (sandbox/
-# docker.go), NOT /app/skills — so skill scripts/wordlists (api-recon etc.) are
-# missing in the worker and recon falls back to a tiny hand-written list. Bake the
-# skills into the worker image so they are present where the agent's Bash runs.
-echo "[artex] 3b/5 bake skills into the worker image"
-rm -rf /tmp/wb && mkdir -p /tmp/wb && cp -r "$APPDIR/skills" /tmp/wb/skills
-printf 'FROM artex-worker:local\nUSER root\nCOPY skills /app/skills\nRUN chown -R 10001:10001 /app/skills 2>/dev/null || true\nUSER 10001:10001\n' > /tmp/wb/Dockerfile
-(cd /tmp/wb && docker build -t artex-worker:local .) || fail "bake skills into worker"
+# The lean worker (Dockerfile.worker) ships only curl/nmap/jq/python3/git, and the
+# runner binds only /workspace + /audit into worker containers (sandbox/docker.go),
+# NOT /app/skills or the recon toolkit — so every skill past api-recon had no tools
+# to run and the agent was stuck with curl. We pin this lean build only to source
+# the exec-wrap binary; the real worker is re-based on artex:local below (step 4b),
+# which already carries the full toolkit (nuclei/httpx/subfinder/katana/ffuf/dalfox/
+# sqlmap/bbot/node/playwright), the nuclei templates, and all /app/skills.
+echo "[artex] 3b/5 pin lean worker as exec-wrap source"
+docker tag artex-worker:local artex-worker:lean-base || fail "tag lean-base"
 
 echo "[artex] 4/5 build + start panel/postgres/runner"
 docker compose up -d --build || fail "compose up"
+
+# Re-base the per-task worker on artex:local so the agent's Bash has the full
+# hunting toolkit + every skill, with the worker hardening (uid 10001, /workspace,
+# no setuid) and the exec-wrap re-applied on top. Overwrites artex-worker:local.
+echo "[artex] 4b/5 bake fat worker (artex:local + exec-wrap) → artex-worker:local"
+rm -rf /tmp/fatw && mkdir -p /tmp/fatw
+cat > /tmp/fatw/Dockerfile <<'FATEOF'
+FROM artex-worker:lean-base AS leanworker
+FROM artex:local
+USER root
+RUN set -eux; \
+    usermod -s /bin/bash artex-exec || true; \
+    mkdir -p /workspace /home/exec; \
+    chown -R 10001:10001 /workspace /home/exec /app/skills 2>/dev/null || true; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+COPY --from=leanworker /usr/local/bin/artex-exec-wrap /usr/local/bin/artex-exec-wrap
+RUN chmod 0755 /usr/local/bin/artex-exec-wrap
+USER 10001:10001
+WORKDIR /workspace
+ENV HOME=/home/exec LANG=C.UTF-8 TERM=xterm
+CMD ["sleep", "infinity"]
+FATEOF
+(cd /tmp/fatw && docker build -t artex-worker:local .) || fail "bake fat worker"
+# New tasks pick up the re-tagged image; restart the runner so it resolves it fresh.
+docker compose restart artex-runner || fail "restart runner"
 
 echo "[artex]   waiting for panel /api/health ..."
 HEALTHY=0

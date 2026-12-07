@@ -78,9 +78,14 @@ def _list(name: str) -> list[str]:
 # server-side goal gate (server/goal_gate.go, goalMinLen=80) accepts it.
 DEFAULT_GOAL_TEMPLATE = (
     "Authorized bug-bounty assessment of the single in-scope asset {url} "
-    "(program: {program}). Enumerate the host, validate genuinely exploitable "
-    "issues with minimal proof, capture concise evidence, and stop. Stay strictly "
-    "within this one asset and do not pivot to any other host."
+    "(program: {program}). Enumerate the host thoroughly and hunt the full range "
+    "of web/API weakness classes. Validate and report EVERY genuinely valid, "
+    "reproducible issue at any severity — from informational and misconfiguration "
+    "(headers, CORS, cookie flags, open redirect, info/version disclosure) up to "
+    "critical (access control, injection, SSRF, RCE, auth bypass, account takeover). "
+    "Capture concise proof for each, invest most effort where impact is highest, and "
+    "stop when the asset is exhausted. Stay strictly within this one asset and do not "
+    "pivot to any other host."
 )
 
 
