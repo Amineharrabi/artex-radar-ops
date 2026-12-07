@@ -152,6 +152,20 @@ in and grind the access-control matrix across ≥2 identities.
   admin endpoints as a normal user). ARTEX requires a non-empty username, so
   stubs carry a generated handle (or an email alias when `GLUE_AUTH_EMAIL_DOMAIN`
   is set).
+- **Program-provided credentials come first.** Before self-registering, the goal
+  tells the agent to check the program's policy/brief (the `program_url` is
+  embedded) for issued test credentials or a "credentials on request" process and
+  prefer those — Radar doesn't store policy text, so this is decided by the agent
+  at recon, not the glue. Toggle the clause with `GLUE_AUTH_POLICY_CHECK` (default on).
+- **Email verification is handled.** For signup flows that email a confirmation
+  link/code, the agent calls ARTEX's host-side `check_registration_email` tool
+  (see below) to read the mail and finish verifying — the per-task sandbox can't
+  reach IMAP, but the ARTEX server can. Generated addresses are **plus-free** so
+  signups don't reject them, via one of two strategies (`GLUE_AUTH_EMAIL_STRATEGY`):
+  - `catchall` (default): `radar-<rand>@<GLUE_AUTH_EMAIL_DOMAIN>` — arbitrary
+    local parts on a catch-all domain, one IMAP mailbox catches them all.
+  - `gmail-dots`: dot-trick variants of `GLUE_AUTH_EMAIL_BASE@gmail.com`
+    (`r.adarbot@`, `ra.darbot@` …) — unique accounts from one plain Gmail.
 - **Issued accounts** (where a program gave you real credentials) go in a
   per-program store — a **gitignored, `chmod 600` `credentials.json`** (passwords
   never touch the repo; ARTEX also encrypts them at rest and masks them in
@@ -164,14 +178,27 @@ in and grind the access-control matrix across ≥2 identities.
   With accounts stored, mode defaults to `both` (use them *and* top up by
   self-registering to reach `GLUE_AUTH_ACCOUNTS`); set `provided` to use only
   what you entered.
-- Knobs: `GLUE_AUTH_ENABLED` (default on), `GLUE_AUTH_SELF_REGISTER` (on),
-  `GLUE_AUTH_ACCOUNTS` (2), `GLUE_AUTH_EMAIL_DOMAIN` (blank = bare handle),
+- Glue knobs: `GLUE_AUTH_ENABLED` (default on), `GLUE_AUTH_SELF_REGISTER` (on),
+  `GLUE_AUTH_ACCOUNTS` (2), `GLUE_AUTH_EMAIL_STRATEGY` (`catchall`|`gmail-dots`),
+  `GLUE_AUTH_EMAIL_DOMAIN` / `GLUE_AUTH_EMAIL_BASE`, `GLUE_AUTH_POLICY_CHECK` (on),
   `GLUE_AUTH_STORE_PATH` (`credentials.json`). See `glue/artex_radar_glue/creds.py`.
-- **Known gap:** self-registration that requires **email verification** doesn't
-  complete yet — the per-task sandbox's egress wall blocks IMAP, so the agent can
-  submit a signup but can't read the confirmation mail. Works today on signup
-  flows without email confirmation; the clean fix is a host-side inbox tool in
-  ARTEX (ARTEX-side change, not yet built).
+- **The registration mailbox (ARTEX side).** `check_registration_email` reads the
+  one shared mailbox host-side; configure it in `~/artex/.env` (forwarded to the
+  panel container by `docker-compose.yml`), then restart the panel. Use a
+  **dedicated** mailbox + **app-password**, never a personal account — the
+  password is captured at startup and scrubbed from every sandbox child process.
+  ```ini
+  ARTEX_REG_IMAP_HOST=imap.zoho.com        # or imap.gmail.com, imap.fastmail.com
+  ARTEX_REG_IMAP_USERNAME=hunt@yourdomain.com
+  ARTEX_REG_IMAP_PASSWORD=<app-password>
+  # optional: ARTEX_REG_IMAP_PORT (993), ARTEX_REG_IMAP_TLS (true),
+  #           ARTEX_REG_IMAP_MAILBOX (INBOX), ARTEX_REG_IMAP_INSECURE (false)
+  ```
+  For the `catchall` strategy, point `GLUE_AUTH_EMAIL_DOMAIN` at a domain whose
+  catch-all delivers into this mailbox (Zoho/Fastmail support this on one
+  mailbox). Unset = the tool reports "not configured" and self-registration still
+  works on flows that need no email confirmation. ARTEX source for this lives in
+  `regmail/` (minimal IMAP reader) + `agent/tools_regmail.go` + `server/regmail.go`.
 
 ---
 

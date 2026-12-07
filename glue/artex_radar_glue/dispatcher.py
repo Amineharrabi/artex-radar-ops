@@ -144,7 +144,9 @@ def dispatch(cfg: Config, store: Store, artex: ArtexClient, item: PendingItem,
     if cred_store is None:
         cred_store = load_cred_store(cfg)
     credentials = build_credentials(cfg, cred_store, hit)
-    goal = plan.goal + auth_directive(credentials)
+    goal = plan.goal + auth_directive(
+        credentials, program_url=str(hit.get("program_url") or ""),
+        policy_check=cfg.auth_policy_check)
     try:
         task = artex.create_task(hit, goal=goal, llm_profile_ids=profile_ids,
                                  llm_rotate=False, target_gate=cfg.target_gate,

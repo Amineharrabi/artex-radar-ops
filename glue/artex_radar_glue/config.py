@@ -181,7 +181,10 @@ class Config:
     auth_enabled: bool = True
     auth_self_register: bool = True            # top up to auth_accounts by self-registering
     auth_accounts: int = 2                     # identities per task (>=2 enables access-control pivots)
-    auth_email_domain: str = ""               # domain for generated signup aliases (blank = bare handle)
+    auth_email_domain: str = ""               # catch-all domain for generated signup addresses (blank = bare handle)
+    auth_email_strategy: str = "catchall"      # catchall (domain, arbitrary local part) | gmail-dots
+    auth_email_base: str = ""                 # gmail-dots: the plain Gmail local part to vary with dots
+    auth_policy_check: bool = True             # tell the agent to check the program policy for issued creds first
     auth_store_path: str = "credentials.json"  # per-program account store (gitignored, chmod 600)
 
     # --- DNS resolve check (flag + re-check; never auto-reject) ---
@@ -257,6 +260,10 @@ class Config:
         c.auth_self_register = _bool("GLUE_AUTH_SELF_REGISTER", c.auth_self_register)
         c.auth_accounts = _int("GLUE_AUTH_ACCOUNTS", c.auth_accounts)
         c.auth_email_domain = os.environ.get("GLUE_AUTH_EMAIL_DOMAIN", c.auth_email_domain)
+        strat = os.environ.get("GLUE_AUTH_EMAIL_STRATEGY", c.auth_email_strategy).strip().lower()
+        c.auth_email_strategy = strat if strat in ("catchall", "gmail-dots") else "catchall"
+        c.auth_email_base = os.environ.get("GLUE_AUTH_EMAIL_BASE", c.auth_email_base)
+        c.auth_policy_check = _bool("GLUE_AUTH_POLICY_CHECK", c.auth_policy_check)
         c.auth_store_path = os.environ.get("GLUE_AUTH_STORE_PATH", c.auth_store_path)
 
         c.resolve_enabled = _bool("GLUE_RESOLVE_ENABLED", c.resolve_enabled)

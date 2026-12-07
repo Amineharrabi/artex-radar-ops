@@ -120,8 +120,38 @@ def test_directive_mentions_provided_and_self_register():
         {"domain": "d", "username": "u", "password": "pw", "note": ""},
         {"domain": "d", "username": "radar-x", "password": "", "note": ""},
     ]
-    d = auth_directive(creds)
+    d = auth_directive(creds, program_url="https://hackerone.com/acme")
     assert "list_task_credentials" in d
     assert "save_task_credential" in d       # self-register path recorded back
     assert "access-control" in d.lower() or "access control" in d.lower()
     assert "escalation" in d.lower()
+    # Q2: policy-first + the program url, and the email-verification tool
+    assert "https://hackerone.com/acme" in d
+    assert "check_registration_email" in d
+
+
+def test_directive_policy_check_can_be_disabled():
+    creds = [{"domain": "d", "username": "radar-x", "password": "", "note": ""}]
+    d = auth_directive(creds, program_url="https://x/y", policy_check=False)
+    assert "program policy" not in d.lower()
+    assert "check_registration_email" in d  # verification clause still present
+
+
+# --- email-address strategies ------------------------------------------------
+
+def test_gmail_dots_are_unique_and_plus_free():
+    cfg = _cfg(auth_accounts=3, auth_email_strategy="gmail-dots",
+               auth_email_base="radarbot")
+    creds = build_credentials(cfg, None, _hit())
+    addrs = [c["username"] for c in creds]
+    assert len(set(addrs)) == 3                       # distinct
+    assert all(a.endswith("@gmail.com") for a in addrs)
+    assert all("+" not in a for a in addrs)           # no plus-addressing
+    # all collapse to the same mailbox when dots are removed
+    assert {a.split("@")[0].replace(".", "") for a in addrs} == {"radarbot"}
+
+
+def test_catchall_is_default_strategy():
+    cfg = _cfg(auth_accounts=1, auth_email_domain="box.test")
+    creds = build_credentials(cfg, None, _hit(), token_fn=_tokens("aa"))
+    assert creds[0]["username"] == "radar-aa@box.test"

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -38,14 +39,46 @@ MODE_BOTH = "both"                # use provided accounts AND top up by self-reg
 _MODES = (MODE_PROVIDED, MODE_SELF_REGISTER, MODE_BOTH)
 
 
-def _gen_username(email_domain: str, token: str) -> str:
-    """A suggested account handle for a self-registration stub.
+def _dotted_gmail(base: str, index: int) -> str:
+    """A Gmail dot-trick variant of base@gmail.com, distinct per index.
 
-    With an email domain configured, make it a routable-looking address so a
-    signup flow accepts it; otherwise a bare handle (ARTEX only needs the field
-    non-empty, and the agent records whatever it actually creates).
+    Gmail ignores dots in the local part, so a.bcd@gmail.com, ab.cd@gmail.com …
+    all deliver to abcd@gmail.com but look like different addresses to a signup
+    flow — unique accounts from ONE mailbox, and (unlike plus-addressing) rarely
+    rejected. `index` is a bitmask over the gaps between characters; index 0 is
+    the plain address. Falls back to the plain address once variants run out.
     """
-    dom = (email_domain or "").strip().lstrip("@")
+    base = re.sub(r"[^a-z0-9]", "", base.lower())
+    gaps = max(0, len(base) - 1)
+    if gaps == 0 or index <= 0 or index >= (1 << gaps):
+        local = base
+    else:
+        out = [base[0]]
+        for i in range(1, len(base)):
+            if index & (1 << (i - 1)):
+                out.append(".")
+            out.append(base[i])
+        local = "".join(out)
+    return f"{local}@gmail.com"
+
+
+def _gen_username(cfg: Any, index: int, token: str) -> str:
+    """A suggested email for a self-registration stub, plus-addressing-free.
+
+    Two strategies (GLUE_AUTH_EMAIL_STRATEGY):
+      catchall (default): radar-<token>@<domain> — arbitrary local parts on a
+        catch-all domain (e.g. a Zoho/Fastmail catch-all you poll via one IMAP
+        mailbox). Unlimited unique addresses, no '+' that a signup might reject.
+      gmail-dots: dot-trick variants of GLUE_AUTH_EMAIL_BASE@gmail.com — unique
+        accounts from a single plain Gmail, also no '+'.
+    With neither a domain nor a gmail base, fall back to a bare handle (ARTEX
+    only needs the field non-empty).
+    """
+    strategy = (getattr(cfg, "auth_email_strategy", "catchall") or "catchall").lower()
+    base = (getattr(cfg, "auth_email_base", "") or "").strip()
+    if strategy == "gmail-dots" and base:
+        return _dotted_gmail(base, index)
+    dom = (getattr(cfg, "auth_email_domain", "") or "").strip().lstrip("@")
     return f"radar-{token}@{dom}" if dom else f"radar-{token}"
 
 
@@ -172,7 +205,6 @@ def build_credentials(cfg: Any, store: Optional[CredentialStore], hit: dict[str,
     program_id = str(hit.get("program_id") or "")
     host = normalize_host(str(hit.get("host", "")))
     want_total = max(1, int(getattr(cfg, "auth_accounts", 2) or 1))
-    email_domain = getattr(cfg, "auth_email_domain", "") or ""
 
     provided = store.accounts_for(program_id) if store is not None else []
     mode = store.mode_for(program_id, default=_default_mode(cfg)) if store is not None \
@@ -196,23 +228,27 @@ def build_credentials(cfg: Any, store: Optional[CredentialStore], hit: dict[str,
         reg_domain = (provided[0]["domain"] if provided and provided[0].get("domain")
                       else host)
         need = max(0, want_total - len(creds))
-        for _ in range(need):
+        for i in range(need):
             creds.append({
                 "domain": reg_domain,
-                "username": _gen_username(email_domain, token_fn()),
+                "username": _gen_username(cfg, i, token_fn()),
                 "password": "",  # empty => agent self-registers and records it back
-                "note": "self-register: create this account on the target and save the "
-                        "real credentials with save_task_credential",
+                "note": "self-register: create this account on the target's signup flow; "
+                        "if it emails a verification link/code, retrieve it with "
+                        "check_registration_email for this exact address, then save the "
+                        "working login with save_task_credential",
             })
     return creds
 
 
-def auth_directive(creds: list[dict[str, str]]) -> str:
+def auth_directive(creds: list[dict[str, str]], *, program_url: str = "",
+                   policy_check: bool = True) -> str:
     """Goal-text suffix telling the agent to actually use the credentials.
 
     Appended to the dispatch goal (like compliance_suffix). ARTEX already
     surfaces credentials every planner round, but the agent still has to be told
-    to log in and to grind the access-control matrix across accounts — that is
+    to (a) check the program policy for issued credentials before registering,
+    (b) log in, and (c) grind the access-control matrix across accounts — that is
     where the authenticated bugs are.
     """
     if not creds:
@@ -226,10 +262,20 @@ def auth_directive(creds: list[dict[str, str]]) -> str:
             f"(call list_task_credentials — the passwords are already loaded). Log in "
             f"and hunt the authenticated application, not just the public pages.")
     if selfreg:
+        if policy_check:
+            where = f" (check the program policy/brief{f' at {program_url}' if program_url else ''})"
+            parts.append(
+                f" Before registering, confirm whether the program ITSELF issues test "
+                f"credentials or has a 'credentials on request' process{where}; if it "
+                f"does, prefer those over self-registration and record them with "
+                f"save_task_credential.")
         parts.append(
-            f" Self-register {len(selfreg)} more account(s): go through the target's "
-            f"signup flow to create them, then record each working login with "
-            f"save_task_credential so later rounds reuse it instead of re-registering.")
+            f" Otherwise self-register {len(selfreg)} account(s): go through the target's "
+            f"signup flow using the exact email address in each empty-password entry. If "
+            f"the signup sends a verification email, call check_registration_email with "
+            f"that address to fetch the confirmation link or code and complete "
+            f"verification; then record each working login with save_task_credential so "
+            f"later rounds reuse it instead of re-registering.")
     parts.append(
         " With two or more accounts, systematically work the broken-access-control "
         "matrix: IDOR/BOLA on every object reference, horizontal escalation (reach "
