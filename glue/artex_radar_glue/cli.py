@@ -11,6 +11,7 @@
     glue reap [--dry-run]       reclaim leaked Docker sandboxes of non-running ARTEX tasks
     glue reject <id> [--note]   decline a host
     glue status <id>            ARTEX task status + findings for a dispatched item
+    glue creds <list|add|...>   manage authenticated-hunting test accounts
     glue delete <id>            remove one item from the queue
     glue prune [--noise|--free] remove decided items; --noise drops queued noise; --free drops VDP/no-bounty programs
 """
@@ -24,6 +25,7 @@ from typing import Optional
 
 from .artex_client import ArtexClient
 from .config import Config
+from .creds import CredentialStore, build_credentials
 from .dispatcher import (_hit_from_item, auto_approve_pending, compliance_suffix,
                          dispatch, plan_scope, resolve_profile_ids)
 from .maintenance import reap_sandboxes
@@ -449,6 +451,49 @@ def cmd_ev(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_creds(cfg: Config, args: argparse.Namespace) -> int:
+    """Manage the authenticated-hunting credential store (per-program accounts)."""
+    cs = CredentialStore.load(cfg.auth_store_path)
+    action = args.creds_cmd
+    if action == "list":
+        progs = cs.programs()
+        if not progs:
+            print(f"no stored credentials ({cfg.auth_store_path})")
+            return 0
+        for pid in progs:
+            accts = cs.accounts_for(pid)
+            mode = cs.mode_for(pid, default="(default)")
+            print(f"{pid}  [mode={mode}]  {len(accts)} account(s)")
+            for a in accts:
+                pw = "******" if a["password"] else "(self-register)"
+                print(f"    - {a['username']} @ {a['domain'] or '*'}  {pw}"
+                      + (f"  # {a['note']}" if a["note"] else ""))
+        return 0
+    if action == "add":
+        cs.add_account(args.program, domain=args.domain, username=args.user,
+                       password=args.password or "", note=args.note or "")
+        cs.save()
+        print(f"added account '{args.user}' to {args.program}")
+        return 0
+    if action == "mode":
+        cs.set_mode(args.program, args.mode)
+        cs.save()
+        print(f"{args.program} mode = {args.mode}")
+        return 0
+    if action == "rm":
+        ok = (cs.remove_account(args.program, args.user) if args.user
+              else cs.remove_program(args.program))
+        cs.save()
+        print("removed" if ok else "nothing matched")
+        return 0 if ok else 1
+    if action == "build":  # preview the ARTEX credentials list for a host
+        hit = {"program_id": args.program, "host": args.host or "app.example.com"}
+        creds = build_credentials(cfg, cs, hit)
+        print(json.dumps(creds, indent=2))
+        return 0
+    return 1
+
+
 def cmd_delete(cfg: Config, args: argparse.Namespace) -> int:
     store = _open_store(cfg)
     try:
@@ -598,6 +643,25 @@ def build_parser() -> argparse.ArgumentParser:
     pst.add_argument("--findings", action="store_true")
     pst.add_argument("--limit", type=int, default=20)
 
+    pc = sub.add_parser("creds", help="manage authenticated-hunting test accounts")
+    csub = pc.add_subparsers(dest="creds_cmd", required=True)
+    csub.add_parser("list", help="list stored accounts per program")
+    pca = csub.add_parser("add", help="add a test account for a program")
+    pca.add_argument("program")
+    pca.add_argument("--domain", default="", help="host the account applies to (default: the hit's host)")
+    pca.add_argument("--user", required=True, help="username / email")
+    pca.add_argument("--password", default="", help="password (omit => agent self-registers)")
+    pca.add_argument("--note", default="")
+    pcm = csub.add_parser("mode", help="set a program's mode")
+    pcm.add_argument("program")
+    pcm.add_argument("mode", choices=["provided", "self_register", "both"])
+    pcr = csub.add_parser("rm", help="remove an account (--user) or a whole program")
+    pcr.add_argument("program")
+    pcr.add_argument("--user", default="", help="remove just this account; omit to drop the program")
+    pcb = csub.add_parser("build", help="preview the ARTEX credentials list for a program/host")
+    pcb.add_argument("program")
+    pcb.add_argument("--host", default="", help="host to build for (default: app.example.com)")
+
     pdl = sub.add_parser("delete", help="remove one item from the queue")
     pdl.add_argument("id")
 
@@ -619,7 +683,7 @@ _DISPATCH = {
     "show": cmd_show, "approve": cmd_approve, "auto-approve": cmd_auto_approve,
     "reap": cmd_reap, "reject": cmd_reject,
     "status": cmd_status, "resolve": cmd_resolve, "ev": cmd_ev,
-    "delete": cmd_delete, "prune": cmd_prune,
+    "creds": cmd_creds, "delete": cmd_delete, "prune": cmd_prune,
 }
 
 

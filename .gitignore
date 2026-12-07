@@ -3,6 +3,9 @@
 *.env.local
 glue/.env
 glue.db
+# authenticated-hunting credential store (test-account passwords; chmod 600)
+credentials.json
+glue/credentials.json
 # deploy SSH keypair (private key must never be committed)
 deploy/remote/id_ed25519
 deploy/remote/id_ed25519.pub

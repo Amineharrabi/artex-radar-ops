@@ -79,6 +79,7 @@ glue status <id> --findings   # ARTEX task status + findings
 glue reject <id> --note "out of scope"
 glue resolve              # run a DNS resolve / re-check pass now
 glue ev                   # run a tagged recon probe + EV (expected-value) scoring pass now
+glue creds list           # authenticated-hunting test accounts (also: add / mode / rm / build)
 glue delete <id>          # drop one item from the queue (e.g. after approving)
 glue prune                # drop decided (dispatched+rejected) items
 glue prune --noise        # drop queued noise (CI/preview/UUID/EC2-id hosts)
@@ -133,6 +134,44 @@ Kimi, local `httpx`), and the reasons are shown in `glue show`.
   (40 hosts/poll), `GLUE_EV_MAX_ATTEMPTS` (2), `GLUE_EV_PATHS` (override the path
   list), and the gate `GLUE_AUTO_APPROVE_MIN_EV` (0 = off). On-demand pass:
   `glue ev`.
+
+### Authenticated hunting (test accounts + self-registration)
+
+An experienced hacker tests the surface **behind the login** — where the real
+access-control bugs (IDOR/BOLA, privilege escalation, tenant isolation) live.
+The glue gives the swarm the same starting point: at dispatch it attaches test
+accounts to the ARTEX task (`credentials`) and the goal tells the agent to log
+in and grind the access-control matrix across ≥2 identities.
+
+- **Fully autonomous by default.** A program with no stored accounts gets
+  `GLUE_AUTH_ACCOUNTS` (default 2) **self-registration stubs**: a suggested
+  username with an *empty password*, which ARTEX reads as "agent generates" — the
+  agent registers the account on the target's signup flow and records the real
+  login back with `save_task_credential` so later rounds reuse it. Two accounts
+  means the agent can test cross-account access (account B's data as account A,
+  admin endpoints as a normal user). ARTEX requires a non-empty username, so
+  stubs carry a generated handle (or an email alias when `GLUE_AUTH_EMAIL_DOMAIN`
+  is set).
+- **Issued accounts** (where a program gave you real credentials) go in a
+  per-program store — a **gitignored, `chmod 600` `credentials.json`** (passwords
+  never touch the repo; ARTEX also encrypts them at rest and masks them in
+  logs/chat). Manage it with `glue creds`:
+  ```bash
+  glue creds add hackerone:acme --domain app.acme.com --user you@alias.test --password 'PW'
+  glue creds mode hackerone:acme both    # provided | self_register | both
+  glue creds build hackerone:acme        # preview the credentials list a dispatch would send
+  ```
+  With accounts stored, mode defaults to `both` (use them *and* top up by
+  self-registering to reach `GLUE_AUTH_ACCOUNTS`); set `provided` to use only
+  what you entered.
+- Knobs: `GLUE_AUTH_ENABLED` (default on), `GLUE_AUTH_SELF_REGISTER` (on),
+  `GLUE_AUTH_ACCOUNTS` (2), `GLUE_AUTH_EMAIL_DOMAIN` (blank = bare handle),
+  `GLUE_AUTH_STORE_PATH` (`credentials.json`). See `glue/artex_radar_glue/creds.py`.
+- **Known gap:** self-registration that requires **email verification** doesn't
+  complete yet — the per-task sandbox's egress wall blocks IMAP, so the agent can
+  submit a signup but can't read the confirmation mail. Works today on signup
+  flows without email confirmation; the clean fix is a host-side inbox tool in
+  ARTEX (ARTEX-side change, not yet built).
 
 ---
 
@@ -310,6 +349,7 @@ glue/                     the Radar→(gate)→ARTEX glue (Python, httpx + stdli
     resolve.py            pub/priv/unresolved DNS classification
     recon.py              cheap RoE-tagged, scope-pinned HTTP probe (pre-dispatch)
     ev.py                 deterministic expected-value scoring from probe signals
+    creds.py              authenticated-hunting: per-program account store + credentials builder
     noise.py              is_noise (CI/preview/UUID/EC2-id)
     cli.py                the `glue` CLI
   tests/                  unit tests (offline)

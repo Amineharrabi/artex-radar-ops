@@ -171,6 +171,19 @@ class Config:
     ev_max_attempts: int = 2                   # give up probing after this many tries
     ev_paths: list[str] = field(default_factory=list)  # override the well-known path list
 
+    # --- authenticated hunting (test accounts + self-registration) ---
+    # Give the swarm what an experienced hacker has: a logged-in session. Test
+    # accounts for a program are kept in a gitignored 0600 JSON store (see
+    # creds.py / `glue creds`); at dispatch they are attached to the ARTEX task
+    # and the goal tells the agent to work the authenticated access-control
+    # matrix. With no stored accounts, self-registration stubs make the flow
+    # fully autonomous (empty password => the agent registers + records it).
+    auth_enabled: bool = True
+    auth_self_register: bool = True            # top up to auth_accounts by self-registering
+    auth_accounts: int = 2                     # identities per task (>=2 enables access-control pivots)
+    auth_email_domain: str = ""               # domain for generated signup aliases (blank = bare handle)
+    auth_store_path: str = "credentials.json"  # per-program account store (gitignored, chmod 600)
+
     # --- DNS resolve check (flag + re-check; never auto-reject) ---
     resolve_enabled: bool = True
     resolve_recheck_hours: float = 24.0   # keep re-checking unresolved items this long
@@ -239,6 +252,12 @@ class Config:
         c.ev_batch = _int("GLUE_EV_BATCH", c.ev_batch)
         c.ev_max_attempts = _int("GLUE_EV_MAX_ATTEMPTS", c.ev_max_attempts)
         c.ev_paths = _list("GLUE_EV_PATHS") or c.ev_paths
+
+        c.auth_enabled = _bool("GLUE_AUTH_ENABLED", c.auth_enabled)
+        c.auth_self_register = _bool("GLUE_AUTH_SELF_REGISTER", c.auth_self_register)
+        c.auth_accounts = _int("GLUE_AUTH_ACCOUNTS", c.auth_accounts)
+        c.auth_email_domain = os.environ.get("GLUE_AUTH_EMAIL_DOMAIN", c.auth_email_domain)
+        c.auth_store_path = os.environ.get("GLUE_AUTH_STORE_PATH", c.auth_store_path)
 
         c.resolve_enabled = _bool("GLUE_RESOLVE_ENABLED", c.resolve_enabled)
         try:

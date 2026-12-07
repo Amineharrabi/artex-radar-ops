@@ -17,6 +17,7 @@ from typing import Optional
 
 from .artex_client import ArtexClient
 from .config import Config
+from .creds import CredentialStore, auth_directive, build_credentials
 from .radar_client import RadarClient
 from .store import (STATUS_APPROVED, STATUS_DISPATCHED, STATUS_FAILED,
                     STATUS_PENDING, PendingItem, Store)
@@ -126,14 +127,29 @@ def resolve_profile_ids(cfg: Config, artex: ArtexClient) -> list[int]:
     return []
 
 
+def load_cred_store(cfg: Config) -> Optional[CredentialStore]:
+    """The authenticated-hunting credential store, or None when auth is off."""
+    if not cfg.auth_enabled:
+        return None
+    return CredentialStore.load(cfg.auth_store_path)
+
+
 def dispatch(cfg: Config, store: Store, artex: ArtexClient, item: PendingItem,
-             plan: ScopePlan, *, decided_by: str = "operator") -> DispatchResult:
+             plan: ScopePlan, *, decided_by: str = "operator",
+             cred_store: Optional[CredentialStore] = None) -> DispatchResult:
     hit = _hit_from_item(store, item)
     profile_ids = resolve_profile_ids(cfg, artex)
+    # Authenticated hunting: attach test accounts (provided + self-register stubs)
+    # and tell the agent, in the goal, to actually work the logged-in surface.
+    if cred_store is None:
+        cred_store = load_cred_store(cfg)
+    credentials = build_credentials(cfg, cred_store, hit)
+    goal = plan.goal + auth_directive(credentials)
     try:
-        task = artex.create_task(hit, goal=plan.goal, llm_profile_ids=profile_ids,
+        task = artex.create_task(hit, goal=goal, llm_profile_ids=profile_ids,
                                  llm_rotate=False, target_gate=cfg.target_gate,
-                                 timeout_seconds=cfg.task_timeout_seconds)
+                                 timeout_seconds=cfg.task_timeout_seconds,
+                                 credentials=credentials)
         task_id = str(task.get("id"))
         if not task_id or task_id == "None":
             raise RuntimeError(f"ARTEX returned no task id: {json.dumps(task)[:200]}")
@@ -233,12 +249,14 @@ def auto_approve_pending(cfg: Config, store: Store, artex: ArtexClient,
         return []
 
     results: list[DispatchResult] = []
+    cred_store = load_cred_store(cfg)  # load once; reused for every dispatch this pass
     for it in picked:
         try:
             hit = _hit_from_item(store, it)
             plan = plan_scope(cfg, hit, mode, radar=radar)
             store.set_status(it.hit_id, STATUS_APPROVED, decided_by="auto")
-            res = dispatch(cfg, store, artex, it, plan, decided_by="auto")
+            res = dispatch(cfg, store, artex, it, plan, decided_by="auto",
+                           cred_store=cred_store)
             results.append(res)
             log(f"[auto] {it.host} -> ARTEX task {res.task_id} [{plan.mode}] {plan.summary}")
         except Exception as e:  # isolate: dispatch() already marked it 'failed'

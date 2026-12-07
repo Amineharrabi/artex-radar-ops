@@ -146,6 +146,7 @@ class ArtexClient:
                     goal_template: Optional[str] = None,
                     llm_profile_ids: list[int], llm_rotate: bool = False,
                     target_gate: bool = True, timeout_seconds: int = 0,
+                    credentials: Optional[list[dict[str, Any]]] = None,
                     name: str = "") -> dict[str, Any]:
         if goal is None:
             goal = build_goal(hit, goal_template or "")
@@ -160,6 +161,10 @@ class ArtexClient:
             payload["llm_profile_ids"] = llm_profile_ids
         if timeout_seconds and timeout_seconds > 0:
             payload["timeout_seconds"] = timeout_seconds
+        # Authenticated hunting: test accounts declared at creation. An empty
+        # password tells ARTEX the agent self-registers and records it back.
+        if credentials:
+            payload["credentials"] = credentials
         r = self._post("/api/tasks", payload)
         if r.status_code == 400:
             raise ArtexError(f"ARTEX rejected the task (400): {r.text[:300]}")
