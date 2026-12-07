@@ -65,7 +65,12 @@ CREATE TABLE IF NOT EXISTS pending (
     resolve_status     TEXT,
     resolve_ips        TEXT,
     resolve_checked_at REAL,
-    resolve_attempts   INTEGER DEFAULT 0
+    resolve_attempts   INTEGER DEFAULT 0,
+    ev_score           INTEGER,
+    ev_signals         TEXT,
+    ev_reasons         TEXT,
+    ev_checked_at      REAL,
+    ev_attempts        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending(status);
 CREATE INDEX IF NOT EXISTS idx_pending_score ON pending(score DESC);
@@ -101,9 +106,15 @@ class PendingItem:
     resolve_ips: Optional[list] = None
     resolve_checked_at: Optional[float] = None
     resolve_attempts: int = 0
+    ev_score: Optional[int] = None
+    ev_reasons: Optional[list] = None
+    ev_signals: Optional[dict] = None
+    ev_checked_at: Optional[float] = None
+    ev_attempts: int = 0
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "PendingItem":
+        keys = r.keys()
         return cls(
             hit_id=r["hit_id"], host=r["host"], hit_type=r["hit_type"] or "",
             program_id=r["program_id"] or "", program_name=r["program_name"] or "",
@@ -119,6 +130,11 @@ class PendingItem:
             resolve_ips=json.loads(r["resolve_ips"] or "[]"),
             resolve_checked_at=r["resolve_checked_at"],
             resolve_attempts=r["resolve_attempts"] or 0,
+            ev_score=(r["ev_score"] if "ev_score" in keys else None),
+            ev_reasons=json.loads(r["ev_reasons"] or "[]") if "ev_reasons" in keys else [],
+            ev_signals=json.loads(r["ev_signals"] or "{}") if "ev_signals" in keys else {},
+            ev_checked_at=(r["ev_checked_at"] if "ev_checked_at" in keys else None),
+            ev_attempts=(r["ev_attempts"] or 0) if "ev_attempts" in keys else 0,
         )
 
 
@@ -140,6 +156,11 @@ class Store:
             "resolve_ips": "TEXT",
             "resolve_checked_at": "REAL",
             "resolve_attempts": "INTEGER DEFAULT 0",
+            "ev_score": "INTEGER",
+            "ev_signals": "TEXT",
+            "ev_reasons": "TEXT",
+            "ev_checked_at": "REAL",
+            "ev_attempts": "INTEGER DEFAULT 0",
         }
         for name, decl in adds.items():
             if name not in cols:
@@ -282,6 +303,39 @@ class Store:
             (recheck_cutoff, limit),
         ).fetchall()
         return [(r["hit_id"], r["host"], r["hit_type"] or "") for r in rows]
+
+    # --- expected-value probe tracking ---
+    def set_ev(self, hit_id: str, score: int, reasons: list[str],
+               signals: dict[str, Any]) -> None:
+        self.conn.execute(
+            "UPDATE pending SET ev_score=?, ev_reasons=?, ev_signals=?, "
+            "ev_checked_at=?, ev_attempts=COALESCE(ev_attempts,0)+1 WHERE hit_id=?",
+            (int(score), json.dumps(reasons), json.dumps(signals), time.time(), hit_id),
+        )
+        self.conn.commit()
+
+    def bump_ev_attempt(self, hit_id: str) -> None:
+        """Record a probe attempt that produced no score (skipped/no identity)."""
+        self.conn.execute(
+            "UPDATE pending SET ev_checked_at=?, ev_attempts=COALESCE(ev_attempts,0)+1 "
+            "WHERE hit_id=?",
+            (time.time(), hit_id),
+        )
+        self.conn.commit()
+
+    def items_needing_ev(self, max_attempts: int = 2,
+                         limit: int = 50) -> list[tuple[str, str, str]]:
+        """Pending, publicly-resolvable items not yet EV-scored (within attempt
+        budget). Only probe hosts that actually resolve public — no point touching
+        a host that isn't reachable. Returns (hit_id, host, platform)."""
+        rows = self.conn.execute(
+            "SELECT hit_id, host, platform FROM pending "
+            "WHERE status='pending' AND resolve_status='public' "
+            "AND ev_score IS NULL AND COALESCE(ev_attempts,0) < ? "
+            "ORDER BY score DESC LIMIT ?",
+            (max_attempts, limit),
+        ).fetchall()
+        return [(r["hit_id"], r["host"], r["platform"] or "") for r in rows]
 
     # --- removal ---
     def delete(self, hit_id: str) -> bool:

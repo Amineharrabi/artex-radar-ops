@@ -78,6 +78,7 @@ glue auto-approve [--limit N] [--scope ...]   # dispatch qualifying PUBLIC candi
 glue status <id> --findings   # ARTEX task status + findings
 glue reject <id> --note "out of scope"
 glue resolve              # run a DNS resolve / re-check pass now
+glue ev                   # run a tagged recon probe + EV (expected-value) scoring pass now
 glue delete <id>          # drop one item from the queue (e.g. after approving)
 glue prune                # drop decided (dispatched+rejected) items
 glue prune --noise        # drop queued noise (CI/preview/UUID/EC2-id hosts)
@@ -105,6 +106,33 @@ glue reap [--dry-run]     # reclaim leaked Docker sandboxes of non-running ARTEX
   net, since ingest fails *open* on a program-fetch blip). See
   `glue/artex_radar_glue/programs.py`. Set `GLUE_REQUIRE_PAID=false` to test free
   programs too.
+
+### Expected-value (EV) budgeting
+
+Kimi quota is the real constraint, so the glue takes a **cheap look before it
+spends an expensive hunt**. After DNS resolve, the poller probes each
+publicly-resolvable pending host with a few **RoE-tagged, scope-pinned** HTTP GETs
+(`recon.py`: root + a short well-known-paths list — `/api`, `/graphql`, `/admin`,
+`/.git/HEAD`, `/.env`, swagger, actuator) and scores how worthwhile a hunt is
+0–100 (`ev.py`: login/API/admin surfaces and exposed secrets score high; a parked
+page, off-host redirect or dead host scores near zero). It is **quota-free** (no
+Kimi, local `httpx`), and the reasons are shown in `glue show`.
+
+- **This is the one glue stage that contacts a target before dispatch.** It is
+  deliberately small (≈10 requests/host, short timeouts, redirects that never leave
+  the host, no fuzzing/auth/payloads) and carries the researcher identity on every
+  request — the **same RoE as the hunt**. A host whose platform has no identity
+  handle set is **skipped**, never probed (no untagged traffic), exactly as
+  auto-approve skips it for dispatch.
+- **Advisory by default.** The score is recorded on every item but does **not**
+  gate dispatch until `GLUE_AUTO_APPROVE_MIN_EV > 0`. Watch real scores
+  (`glue list`, `glue show <id>`) first, then set a floor (e.g. `35`) to stop
+  spending hunts on parked/empty hosts. A not-yet-probed host waits (it is probed
+  next poll) rather than dispatching blind.
+- Knobs: `GLUE_EV_ENABLED` (default on), `GLUE_EV_TIMEOUT` (6s), `GLUE_EV_BATCH`
+  (40 hosts/poll), `GLUE_EV_MAX_ATTEMPTS` (2), `GLUE_EV_PATHS` (override the path
+  list), and the gate `GLUE_AUTO_APPROVE_MIN_EV` (0 = off). On-demand pass:
+  `glue ev`.
 
 ---
 
@@ -172,6 +200,7 @@ and restarting the poller. Gates (all `GLUE_AUTO_APPROVE_*`, defaults shown):
 | `..._MAX_INFLIGHT` | `4` | **capacity gate**: never let more than N ARTEX tasks run at once (each holds a Docker sandbox; a box's address pool is finite). `0` = uncapped. Backlog waits in the pending queue, not as paused tasks. |
 | `..._SCOPE` | `GLUE_SCOPE_MODE` | scope breadth (`host`/`root`/`program`) for auto tasks |
 | `..._PROGRAMS` | `` (all) | comma allowlist of `program_id`s — pin auto-approve to programs you've vetted |
+| `..._MIN_EV` | `0` | **EV floor** (0 = gate off; the probe still records EV). Only dispatch hosts a cheap tagged recon probe scored `>=` this (see Expected-value budgeting) |
 
 `glue auto-approve [--limit N] [--scope ...]` runs one pass on demand (handy to drain
 the backlog or test); `GLUE_DRY_RUN=true glue auto-approve` lists what *would* go
@@ -279,6 +308,8 @@ glue/                     the Radar→(gate)→ARTEX glue (Python, httpx + stdli
     dispatcher.py         plan_scope + dispatch + RoE compliance suffix
     poller.py             poll_once: noise-drop + DNS resolve → queue
     resolve.py            pub/priv/unresolved DNS classification
+    recon.py              cheap RoE-tagged, scope-pinned HTTP probe (pre-dispatch)
+    ev.py                 deterministic expected-value scoring from probe signals
     noise.py              is_noise (CI/preview/UUID/EC2-id)
     cli.py                the `glue` CLI
   tests/                  unit tests (offline)

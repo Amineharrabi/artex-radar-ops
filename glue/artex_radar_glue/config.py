@@ -159,6 +159,17 @@ class Config:
     auto_approve_max_inflight: int = 4         # cap concurrent ARTEX tasks (0 = uncapped); don't flood a single box
     auto_approve_scope: str = ""               # "" = use scope_mode; else host|root|program
     auto_approve_programs: list[str] = field(default_factory=list)  # allowlist; empty = all
+    auto_approve_min_ev: int = 0               # EV floor for auto-dispatch (0 = gate OFF; probe still records EV)
+
+    # --- expected-value probe (cheap, RoE-tagged recon before an expensive hunt) ---
+    # The poller probes publicly-resolvable pending hosts with a few tagged GETs and
+    # scores how worthwhile a hunt is (recon.py + ev.py). Quota-free (no Kimi). The
+    # score is advisory until GLUE_AUTO_APPROVE_MIN_EV > 0 turns it into a gate.
+    ev_enabled: bool = True
+    ev_timeout: int = 6                        # per-request timeout (s)
+    ev_batch: int = 40                         # max hosts probed per poll
+    ev_max_attempts: int = 2                   # give up probing after this many tries
+    ev_paths: list[str] = field(default_factory=list)  # override the well-known path list
 
     # --- DNS resolve check (flag + re-check; never auto-reject) ---
     resolve_enabled: bool = True
@@ -221,6 +232,13 @@ class Config:
         ascope = os.environ.get("GLUE_AUTO_APPROVE_SCOPE", c.auto_approve_scope).strip().lower()
         c.auto_approve_scope = ascope if ascope in ("host", "root", "program") else ""
         c.auto_approve_programs = _list("GLUE_AUTO_APPROVE_PROGRAMS") or c.auto_approve_programs
+        c.auto_approve_min_ev = _int("GLUE_AUTO_APPROVE_MIN_EV", c.auto_approve_min_ev)
+
+        c.ev_enabled = _bool("GLUE_EV_ENABLED", c.ev_enabled)
+        c.ev_timeout = _int("GLUE_EV_TIMEOUT", c.ev_timeout)
+        c.ev_batch = _int("GLUE_EV_BATCH", c.ev_batch)
+        c.ev_max_attempts = _int("GLUE_EV_MAX_ATTEMPTS", c.ev_max_attempts)
+        c.ev_paths = _list("GLUE_EV_PATHS") or c.ev_paths
 
         c.resolve_enabled = _bool("GLUE_RESOLVE_ENABLED", c.resolve_enabled)
         try:

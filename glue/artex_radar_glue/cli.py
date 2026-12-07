@@ -28,7 +28,7 @@ from .dispatcher import (_hit_from_item, auto_approve_pending, compliance_suffix
                          dispatch, plan_scope, resolve_profile_ids)
 from .maintenance import reap_sandboxes
 from .noise import is_noise
-from .poller import poll_once, resolve_pending, run_forever
+from .poller import ev_pending, poll_once, resolve_pending, run_forever
 from .radar_client import RadarClient
 from .resolve import looks_internal
 from .store import (STATUS_APPROVED, STATUS_DISPATCHED, STATUS_FAILED,
@@ -180,8 +180,9 @@ def _print_item_row(it: PendingItem) -> None:
     flag = {STATUS_PENDING: " ", STATUS_APPROVED: "+", STATUS_REJECTED: "x",
             "dispatched": "*", "failed": "!"}.get(it.status, "?")
     task = f" task={it.artex_task_id}" if it.artex_task_id else ""
+    ev = f"ev={it.ev_score:>3}" if it.ev_score is not None else "ev= - "
     print(f"{flag} {_short(it.hit_id)}  {_ts_short(it.detected_at)}  score={it.score:>3}  "
-          f"{_dns_tag(it)}  {it.status:<10} {it.platform:<9} {it.host}{task}")
+          f"{ev}  {_dns_tag(it)}  {it.status:<10} {it.platform:<9} {it.host}{task}")
 
 
 def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
@@ -230,6 +231,15 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
         if looks_internal(it.host):
             print("            note: name looks internal (internal/corp/mgmt/vpn) — "
                   "often non-public")
+        if it.ev_score is not None:
+            print(f"EV          {it.ev_score}/100   (hunt-worthiness from a tagged recon probe)")
+            for reason in (it.ev_reasons or []):
+                print(f"            - {reason}")
+            seen = (it.ev_signals or {}).get("paths_seen") or []
+            if seen:
+                print(f"            paths: {', '.join(seen[:12])}")
+        elif it.resolve_status == "public":
+            print("EV          (not probed yet — run `glue ev`)")
         print(f"status      {it.status}" + (f"   artex_task={it.artex_task_id}" if it.artex_task_id else ""))
         if it.cert_domains:
             print(f"cert SANs   {', '.join(it.cert_domains[:8])}"
@@ -425,6 +435,20 @@ def cmd_resolve(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ev(cfg: Config, args: argparse.Namespace) -> int:
+    store = _open_store(cfg)
+    try:
+        counts = ev_pending(cfg, store)
+        if counts:
+            print("ev: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        else:
+            print("nothing needed an EV probe "
+                  "(only publicly-resolvable, un-probed pending hosts are probed)")
+    finally:
+        store.close()
+    return 0
+
+
 def cmd_delete(cfg: Config, args: argparse.Namespace) -> int:
     store = _open_store(cfg)
     try:
@@ -539,6 +563,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--limit", type=int, default=100)
 
     sub.add_parser("resolve", help="run a DNS resolve / re-check pass now")
+    sub.add_parser("ev", help="run a tagged recon probe + EV scoring pass now")
 
     ps = sub.add_parser("show", help="detail for one item")
     ps.add_argument("id")
@@ -593,7 +618,7 @@ _DISPATCH = {
     "artex-setup": cmd_artex_setup, "poll": cmd_poll, "list": cmd_list,
     "show": cmd_show, "approve": cmd_approve, "auto-approve": cmd_auto_approve,
     "reap": cmd_reap, "reject": cmd_reject,
-    "status": cmd_status, "resolve": cmd_resolve,
+    "status": cmd_status, "resolve": cmd_resolve, "ev": cmd_ev,
     "delete": cmd_delete, "prune": cmd_prune,
 }
 

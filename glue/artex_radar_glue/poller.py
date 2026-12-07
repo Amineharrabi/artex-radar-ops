@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from .artex_client import ArtexClient
 from .config import Config
 from .dispatcher import auto_approve_pending
+from .ev import score_ev
 from .noise import is_noise
 from .radar_client import RadarClient
+from .recon import identity_headers, probe_host
 from .resolve import resolve_many
 from .store import Store, to_epoch
 
@@ -33,6 +35,7 @@ class PollResult:
     resolved: dict = field(default_factory=dict)
     dropped_noise: int = 0
     dropped_free: int = 0
+    ev: dict = field(default_factory=dict)
 
 
 def resolve_pending(cfg: Config, store: Store) -> dict[str, int]:
@@ -58,6 +61,44 @@ def resolve_pending(cfg: Config, store: Store) -> dict[str, int]:
             store.set_resolution(hit_id, status, ips)
             counts[status] = counts.get(status, 0) + 1
     return counts
+
+
+def ev_pending(cfg: Config, store: Store) -> dict[str, int]:
+    """Probe publicly-resolvable pending hosts and record an EV score per item.
+
+    This is the one glue stage that contacts a target (a few RoE-tagged GETs). It
+    only touches hosts that already resolve public, skips any whose platform has no
+    RoE identity (no untagged traffic), and never raises per host. Returns a small
+    summary: {"scored": N, "skipped": M, "high": H} where high = EV>=50.
+    """
+    if not cfg.ev_enabled:
+        return {}
+    items = store.items_needing_ev(max_attempts=cfg.ev_max_attempts, limit=cfg.ev_batch)
+    if not items:
+        return {}
+    paths = cfg.ev_paths or None
+    scored = skipped = high = 0
+    for hit_id, host, platform in items:
+        identity = identity_headers(cfg, platform)
+        if identity is None:  # RoE: never send untagged traffic to a target
+            store.bump_ev_attempt(hit_id)
+            skipped += 1
+            continue
+        try:
+            sig = probe_host(host, identity=identity, paths=paths, timeout=cfg.ev_timeout)
+            score, reasons = score_ev(sig)
+            store.set_ev(hit_id, score, reasons, sig)
+            scored += 1
+            if score >= 50:
+                high += 1
+        except Exception:
+            store.bump_ev_attempt(hit_id)
+    out = {"scored": scored}
+    if skipped:
+        out["skipped"] = skipped
+    if high:
+        out["high"] = high
+    return out
 
 
 def _backfill_hours() -> float:
@@ -109,8 +150,14 @@ def poll_once(cfg: Config, store: Store, radar: RadarClient) -> PollResult:
         resolved = resolve_pending(cfg, store)
     except Exception:
         pass
+    ev = {}
+    try:
+        ev = ev_pending(cfg, store)
+    except Exception:
+        pass
     return PollResult(scanned=scanned, new=new, watermark=max_seen,
-                      resolved=resolved, dropped_noise=dropped, dropped_free=dropped_free)
+                      resolved=resolved, dropped_noise=dropped, dropped_free=dropped_free,
+                      ev=ev)
 
 
 def _auto_approve_pass(cfg: Config, store: Store, radar: RadarClient, log) -> None:
@@ -137,7 +184,7 @@ def run_forever(cfg: Config, store: Store, radar: RadarClient, *, log=print) -> 
     while True:
         try:
             res = poll_once(cfg, store, radar)
-            if res.new or res.resolved or res.dropped_noise or res.dropped_free:
+            if res.new or res.resolved or res.dropped_noise or res.dropped_free or res.ev:
                 parts = []
                 if res.new:
                     parts.append(f"+{res.new} new (scanned {res.scanned})")
@@ -148,6 +195,9 @@ def run_forever(cfg: Config, store: Store, radar: RadarClient, *, log=print) -> 
                 if res.resolved:
                     parts.append("resolved " + ", ".join(
                         f"{k}={v}" for k, v in sorted(res.resolved.items())))
+                if res.ev:
+                    parts.append("ev " + ", ".join(
+                        f"{k}={v}" for k, v in sorted(res.ev.items())))
                 log("[poller] " + "; ".join(parts))
             if cfg.auto_approve:
                 _auto_approve_pass(cfg, store, radar, log)

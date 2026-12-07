@@ -172,6 +172,12 @@ def auto_approve_ok(cfg: Config, item: PendingItem) -> bool:
         return False
     if item.score < cfg.auto_approve_min_score:
         return False
+    # Expected-value gate: when a floor is set, only dispatch hosts a cheap recon
+    # probe found worthwhile. A not-yet-probed host (ev_score is None) waits — it is
+    # probed on the next poll — rather than being dispatched blind.
+    if cfg.auto_approve_min_ev > 0:
+        if item.ev_score is None or item.ev_score < cfg.auto_approve_min_ev:
+            return False
     if cfg.auto_approve_programs and item.program_id not in cfg.auto_approve_programs:
         return False
     return True
